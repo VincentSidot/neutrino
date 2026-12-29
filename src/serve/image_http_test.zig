@@ -950,6 +950,10 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
             return 786_432;
         }
 
+        fn peak(_: *const anyopaque, w: u32, h: u32) u64 {
+            return if (@as(u64, w) * h > 1_048_576) 13_500 << 20 else 9_000 << 20;
+        }
+
         fn gen(
             raw: *anyopaque,
             a: Allocator,
@@ -957,12 +961,17 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
             req: image_gen.pipeline.GenerateRequest,
         ) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            const need_bytes: u64 = if (@as(u64, req.width) * req.height > 1_048_576) 13_500 << 20 else 9_000 << 20;
-            try image_gen.vram_plan.checkPreflight(
+            const need_bytes = peak(raw, req.width, req.height);
+            try image_gen.vram_plan.checkPreflightWithFitSearch(
+                image_gen.schedule.qwen21_sizes,
+                req.width,
+                req.height,
                 self.avail_bytes,
                 .{ .dit_bytes = need_bytes, .decode_bytes = 1800 << 20 },
                 maxPix(raw),
                 maxPixEdit(raw),
+                raw,
+                peak,
                 req.vram_shortage,
             );
             _ = self.steps_run.fetchAdd(1, .monotonic);
@@ -981,7 +990,7 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
     var mock: PreflightMock = .{};
     const ctx: image_http.ImageContext = .{ .backend = mock.asBackend() };
 
-    // 1. Non-stream oversized request -> 507 vram_too_small in < 100 ms with 0 steps executed!
+    // 1. Non-stream oversized request -> 507 vram_too_small in < 100 ms with 0 steps executed and `fits`!
     const t0 = std.Io.Timestamp.now(io, .awake);
     const r507 = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":2048,\"height\":2048}");
     defer gpa.free(r507);
@@ -994,14 +1003,24 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
     try std.testing.expect(std.mem.find(u8, r507, "\"available_mib\":10000") != null);
     try std.testing.expect(std.mem.find(u8, r507, "\"max_pixels_now\":1048576") != null);
     try std.testing.expect(std.mem.find(u8, r507, "\"max_pixels_now_edit\":786432") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "\"fits\":{\"w\":1024,\"h\":1024}") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "The largest that fits with these proportions is 1024x1024: ask for that size or smaller.") != null);
 
-    // 2. Streaming oversized request -> structured SSE error with code/need_mib/available_mib/max_pixels_now/max_pixels_now_edit.
+    // 2. Streaming oversized request -> structured SSE error with identical `fits` and sentence (#189).
     const rsse = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":2048,\"height\":2048,\"stream\":true}");
     defer gpa.free(rsse);
     try std.testing.expect(std.mem.find(u8, rsse, "\"type\":\"error\",\"code\":\"vram_too_small\"") != null);
     try std.testing.expect(std.mem.find(u8, rsse, "\"max_pixels_now\":1048576") != null);
     try std.testing.expect(std.mem.find(u8, rsse, "\"max_pixels_now_edit\":786432") != null);
+    try std.testing.expect(std.mem.find(u8, rsse, "\"fits\":{\"w\":1024,\"h\":1024}") != null);
+    try std.testing.expect(std.mem.find(u8, rsse, "The largest that fits with these proportions is 1024x1024: ask for that size or smaller.") != null);
     try std.testing.expectEqual(@as(u32, 0), mock.steps_run.load(.acquire));
+
+    // 2b. Re-asking the refused request at `fits` (`1024x1024`) succeeds with HTTP 200 (#189)!
+    const r200 = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":1024,\"height\":1024}");
+    defer gpa.free(r200);
+    try std.testing.expect(std.mem.startsWith(u8, r200, "HTTP/1.1 200 "));
+    try std.testing.expectEqual(@as(u32, 1), mock.steps_run.load(.acquire));
 
     // 3. capabilities.image.models[].sizes exposes BOTH max_pixels_now AND max_pixels_now_edit!
     const control_http = @import("control_http.zig");

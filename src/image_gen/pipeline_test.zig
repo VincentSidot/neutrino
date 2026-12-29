@@ -88,6 +88,62 @@ test "computeRefDimensions applies smart auto-cap and explicit ref_resolution" {
     try std.testing.expectEqual(@as(u32, 352), r_exp.h);
 }
 
+test "sameAspectWithin16 and computeEditRefDimensions match first source to result grid (#189)" {
+    // Exact and 16-px-rounded matching proportions.
+    try std.testing.expect(pipeline.sameAspectWithin16(2752, 1552, 2752, 1552));
+    try std.testing.expect(pipeline.sameAspectWithin16(2752, 1552, 2752, 1536));
+    try std.testing.expect(pipeline.sameAspectWithin16(2752, 1552, 2384, 1344));
+    try std.testing.expect(pipeline.sameAspectWithin16(2752, 1552, 1376, 768));
+    try std.testing.expect(pipeline.sameAspectWithin16(1920, 1080, 2752, 1536));
+    try std.testing.expect(pipeline.sameAspectWithin16(1728, 2304, 1536, 2048));
+    try std.testing.expect(pipeline.sameAspectWithin16(2048, 1360, 2048, 1360));
+
+    // Distinct proportions must not match.
+    try std.testing.expect(!pipeline.sameAspectWithin16(1024, 1024, 1024, 768));
+    try std.testing.expect(!pipeline.sameAspectWithin16(2752, 1552, 1024, 1024));
+    try std.testing.expect(!pipeline.sameAspectWithin16(1024, 1024, 1024, 992));
+    try std.testing.expect(!pipeline.sameAspectWithin16(0, 1024, 1024, 1024));
+
+    // 1. Whole-picture edit (`ri == 0`, `ref_resolution == 0`, same proportions): exact result size!
+    // Even for `2048x1360` (non-multiple of 32) and `2752x1536` (> 2048 wide).
+    const e_exact = pipeline.computeEditRefDimensions(0, 2048, 1360, 2048, 1360, 1, 0, true);
+    try std.testing.expectEqual(@as(u32, 2048), e_exact.w);
+    try std.testing.expectEqual(@as(u32, 1360), e_exact.h);
+    try std.testing.expect(!e_exact.needs_resize);
+
+    const e_wide = pipeline.computeEditRefDimensions(0, 2752, 1552, 2752, 1536, 1, 0, true);
+    try std.testing.expectEqual(@as(u32, 2752), e_wide.w);
+    try std.testing.expectEqual(@as(u32, 1536), e_wide.h);
+    try std.testing.expect(e_wide.needs_resize);
+
+    const e_photo = pipeline.computeEditRefDimensions(0, 1728, 2304, 1536, 2048, 1, 0, true);
+    try std.testing.expectEqual(@as(u32, 1536), e_photo.w);
+    try std.testing.expectEqual(@as(u32, 2048), e_photo.h);
+    try std.testing.expect(e_photo.needs_resize);
+
+    // 2. Secondary source (`ri > 0`) stays reduced as today (`768` cap for 4 refs, `1024` for 2 refs).
+    const e_sec2 = pipeline.computeEditRefDimensions(1, 2048, 1152, 2048, 1152, 2, 0, true);
+    const base_sec2 = pipeline.computeRefDimensions(2048, 1152, 2, 0);
+    try std.testing.expectEqual(base_sec2.w, e_sec2.w);
+    try std.testing.expectEqual(base_sec2.h, e_sec2.h);
+
+    const e_sec4 = pipeline.computeEditRefDimensions(2, 1024, 1024, 2048, 2048, 4, 0, true);
+    try std.testing.expectEqual(@as(u32, 768), e_sec4.w);
+    try std.testing.expectEqual(@as(u32, 768), e_sec4.h);
+
+    // 3. Explicit `ref_resolution` is obeyed as today even on `ri == 0`.
+    const e_exp = pipeline.computeEditRefDimensions(0, 2048, 1152, 2048, 1152, 1, 1024, true);
+    const base_exp = pipeline.computeRefDimensions(2048, 1152, 1, 1024);
+    try std.testing.expectEqual(base_exp.w, e_exp.w);
+    try std.testing.expectEqual(base_exp.h, e_exp.h);
+
+    // 4. Different proportions fall back to `computeRefDimensions`.
+    const e_diff = pipeline.computeEditRefDimensions(0, 2752, 1552, 1024, 1024, 1, 0, true);
+    const base_diff = pipeline.computeRefDimensions(2752, 1552, 1, 0);
+    try std.testing.expectEqual(base_diff.w, e_diff.w);
+    try std.testing.expectEqual(base_diff.h, e_diff.h);
+}
+
 test "tokenizeQwenImage21Prompt supports inline, repeated, out-of-order, and prepended <imageN> tags" {
     const gpa = std.testing.allocator;
     var tok = try buildByteTestTokenizer(gpa);

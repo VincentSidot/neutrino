@@ -88,8 +88,20 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      across all image stages + 1-shot stage-start OOM retry with `+512 MiB`
      headroom & `{stage, need_mib, available_mib}` reporting, **pre-flight
      per-stage VRAM check** returning HTTP **`507 vram_too_small`** with
-     `{stage, need_mib, available_mib, max_pixels_now, max_pixels_now_edit}`
-     before step 0, **decode VRAM wait+retry keeping latents in RAM** without
+     `{stage, need_mib, available_mib, max_pixels_now, max_pixels_now_edit, fits}`
+     (plus actionable refusal sentence naming the largest 16-aligned `{w, h}`
+     with the requested proportions that fits for **this** exact request — or
+     `"fits": null` when nothing fits — identical across HTTP JSON and SSE
+     `"type": "error"`, `#189`) before step 0, **exact-grid whole-picture edit
+     reference sizing** on BOTH Qwen-Image-2.1 and Ideogram 4.6 (`#189`:
+     without explicit `ref_resolution`, source 0 is encoded at the exact result
+     `(dst_w, dst_h)` when proportions match within 16 px so `max_pixels_now_edit`
+     matches actual VRAM and high-res edits keep `0 px` drift: RTX 3090
+     `1920 MHz` `68 °C`, Qwen2.1-Turbo `2752×1536` `corr0 0.465 -> 0.9610 @ (0,0)`,
+     `2048×1360` `0.4387 -> 0.9852 @ (0,0)`, Ideogram 4.6 `2048×1152`
+     `0.5781 -> 0.9922 @ (0,0)`, `1536×2048` photo `0.5228 -> 0.7863 @ (0,0)`,
+     refused 1/2/4-source edits re-asked at `fits` pass cleanly, region edits
+     unchanged), **decode VRAM wait+retry keeping latents in RAM** without
      re-denoising, cross-model draw lock + `503 gpu_busy retry_after_ms`),
      `GET /v1/images/loras[?model=]` & `/v1/images/loras/<id>/thumbnail` (warm
      `(mtime,size)` metadata cache, sidecar-or-stem `title`, optional

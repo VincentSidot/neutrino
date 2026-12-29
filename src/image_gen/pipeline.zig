@@ -56,6 +56,10 @@ pub const PromptCondCache = helpers.PromptCondCache;
 pub const RefDims = helpers.RefDims;
 /// Computes reference image dimensions preserving aspect ratio.
 pub const computeRefDimensions = helpers.computeRefDimensions;
+/// Returns `true` when source and result share the same aspect ratio within rounding to 16 (`#189`).
+pub const sameAspectWithin16 = helpers.sameAspectWithin16;
+/// Computes reference image dimensions for edits (`#189`: first whole-picture source matches result size).
+pub const computeEditRefDimensions = helpers.computeEditRefDimensions;
 /// Tokenized `Qwen-Image-2.1` prompt IDs and post-crop reference-image splice indices.
 pub const PromptTokens = helpers.PromptTokens;
 /// Format and tokenize a `Qwen-Image-2.1` prompt (T2I or multi-ref edit) using `tok`.
@@ -522,62 +526,32 @@ pub const QwenImage21Pipeline = struct {
         const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
         const lora_est = try lora_mod.estimateVramMany(gpa, io, lora_specs);
         const te_hit_preflight = self.te_cache.lookup(tok_res.ids) != null and (uncond_tok_opt == null or self.te_cache.lookup(uncond_tok_opt.?.ids) != null);
-        var pred_refs: [16]dit_mod.RefLatent = undefined;
-        var pred_refs_n: usize = 0;
-        var max_enc_h: u32 = 0;
-        var max_enc_w: u32 = 0;
-        for (req.ref_images, 0..) |img_bytes, ri| {
-            const dims = vision.image.peekDimensions(img_bytes) catch vision.image.ImageDimensions{ .width = req.width, .height = req.height };
-            if (ri == 0 and req.region != null) {
-                if (dims.width != req.width or dims.height != req.height) return error.RegionSizeMismatch;
-                max_enc_h = @max(max_enc_h, work_h);
-                max_enc_w = @max(max_enc_w, work_w);
-                if (pred_refs_n < pred_refs.len) {
-                    pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = h_lat, .w_lat = w_lat };
-                    pred_refs_n += 1;
-                }
-                if (use_global_ref) {
-                    const gd = computeRefDimensions(dims.width, dims.height, 5, 512);
-                    max_enc_h = @max(max_enc_h, gd.h);
-                    max_enc_w = @max(max_enc_w, gd.w);
-                    if (pred_refs_n < pred_refs.len) {
-                        pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = gd.h / 16, .w_lat = gd.w / 16 };
-                        pred_refs_n += 1;
-                    }
-                }
-            } else {
-                const rd = computeRefDimensions(dims.width, dims.height, req.ref_images.len, req.ref_resolution);
-                max_enc_h = @max(max_enc_h, rd.h);
-                max_enc_w = @max(max_enc_w, rd.w);
-                if (pred_refs_n < pred_refs.len) {
-                    pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = rd.h / 16, .w_lat = rd.w / 16 };
-                    pred_refs_n += 1;
-                }
-            }
-        }
-        const est_enc_preflight: u64 = if (req.ref_images.len > 0)
-            self.vae.estimateEncodeVramBytes(max_enc_h, max_enc_w) + vram_plan.stage_margin_bytes
-        else
-            0;
-        const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
-        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytesWithAdapters(
-            h_lat,
-            w_lat,
-            @intCast(@max(tok_res.ids.len, if (uncond_tok_opt) |ut| ut.ids.len else 1)),
-            pred_refs[0..pred_refs_n],
-            !use_cfg,
-            lora_est,
-        ) + vram_plan.stage_margin_bytes;
-        try vram_plan.checkPreflight(
+        const src_dims = try vram_plan.SourceDimsList.peek(req.ref_images, req.width, req.height, req.region);
+        var req_plan: vram_plan.Qwen21RequestPlan = .{
+            .dit = &self.dit,
+            .vae = &self.vae,
+            .src_dims = &src_dims,
+            .ref_resolution = req.ref_resolution,
+            .region = req.region,
+            .region_global_ref = req.region_global_ref,
+            .n_txt = @intCast(@max(tok_res.ids.len, if (uncond_tok_opt) |ut| ut.ids.len else 1)),
+            .use_cfg = use_cfg,
+            .lora_est = lora_est,
+            .te_cached = te_hit_preflight,
+        };
+        const preflight_budget = req_plan.budgetForSize(req.width, req.height);
+        const est_enc_preflight = preflight_budget.encode_bytes;
+        const est_dec_vram = preflight_budget.decode_bytes;
+        try vram_plan.checkPreflightWithFitSearch(
+            schedule_mod.qwen21_sizes,
+            req.width,
+            req.height,
             vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
-            .{
-                .encode_bytes = est_enc_preflight,
-                .te_bytes = if (te_hit_preflight) 0 else vram_plan.te_lease_bytes,
-                .dit_bytes = est_dit_preflight,
-                .decode_bytes = est_dec_vram,
-            },
+            preflight_budget,
             self.maxPixelsNow(),
             self.maxPixelsNowEdit(),
+            &req_plan,
+            vram_plan.Qwen21RequestPlan.peakForSize,
             req.vram_shortage,
         );
 
@@ -673,7 +647,7 @@ pub const QwenImage21Pipeline = struct {
                         const rdims = if (ri == 0 and req.region != null)
                             RefDims{ .w = work_w, .h = work_h, .needs_resize = false }
                         else
-                            computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                            computeEditRefDimensions(ri, rgb.width, rgb.height, work_w, work_h, req.ref_images.len, req.ref_resolution, req.region == null);
                         const rh: u32 = rdims.h;
                         const rw: u32 = rdims.w;
                         const rgba_in = if (rdims.needs_resize)
@@ -755,11 +729,18 @@ pub const QwenImage21Pipeline = struct {
                 !use_cfg,
                 lora_est,
             ) + vram_plan.stage_margin_bytes;
-            try vram_plan.checkPreflight(
+            req_plan.n_txt = @max(cond_n_tokens, uncond_n_tokens);
+            req_plan.te_cached = self.te_cache.lookup(tok_res.ids) != null and (uncond_tok_opt == null or self.te_cache.lookup(uncond_tok_opt.?.ids) != null);
+            try vram_plan.checkPreflightWithFitSearch(
+                schedule_mod.qwen21_sizes,
+                req.width,
+                req.height,
                 vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
                 .{ .dit_bytes = est_dit_vram, .decode_bytes = est_dec_vram },
                 self.maxPixelsNow(),
                 self.maxPixelsNowEdit(),
+                &req_plan,
+                vram_plan.Qwen21RequestPlan.peakForSize,
                 req.vram_shortage,
             );
             var dit_attempt: u32 = 0;
@@ -1109,44 +1090,32 @@ pub const Ideogram46Pipeline = struct {
         var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
         const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
         const lora_est = try lora_mod.estimateVramManyFor(gpa, io, .ideogram46, lora_specs);
-        const te_hit_preflight = self.te_cache.lookup(ids);
-        var pred_refs: [16]ideogram_mod.RefLatent = undefined;
-        var pred_refs_n: usize = 0;
-        for (req.ref_images, 0..) |img_bytes, ri| {
-            const dims = vision.image.peekDimensions(img_bytes) catch vision.image.ImageDimensions{ .width = req.width, .height = req.height };
-            if (ri == 0 and req.region != null) {
-                if (dims.width != req.width or dims.height != req.height) return error.RegionSizeMismatch;
-                if (pred_refs_n < pred_refs.len) {
-                    pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = h_lat, .w_lat = w_lat };
-                    pred_refs_n += 1;
-                }
-                if (use_global_ref and pred_refs_n < pred_refs.len) {
-                    const gd = computeRefDimensions(dims.width, dims.height, 5, 512);
-                    pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = gd.h / 16, .w_lat = gd.w / 16 };
-                    pred_refs_n += 1;
-                }
-            } else if (pred_refs_n < pred_refs.len) {
-                const rd = computeRefDimensions(dims.width, dims.height, req.ref_images.len, req.ref_resolution);
-                pred_refs[pred_refs_n] = .{ .data = &.{}, .h_lat = rd.h / 16, .w_lat = rd.w / 16 };
-                pred_refs_n += 1;
-            }
-        }
-        const est_enc_vram: u64 = if (req.ref_images.len > 0)
-            self.vae.estimateEncodeVramBytes(@max(work_h, 1024), @max(work_w, 1024)) + vram_plan.stage_margin_bytes
-        else
-            0;
-        const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
-        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytesWithAdapters(h_lat, w_lat, @intCast(@max(ids.len, 1)), pred_refs[0..pred_refs_n], lora_est) + vram_plan.stage_margin_bytes;
-        try vram_plan.checkPreflight(
+        const te_hit_preflight = self.te_cache.lookup(ids) != null;
+        const src_dims = try vram_plan.SourceDimsList.peek(req.ref_images, req.width, req.height, req.region);
+        var req_plan: vram_plan.Ideogram46RequestPlan = .{
+            .dit = &self.dit,
+            .vae = &self.vae,
+            .src_dims = &src_dims,
+            .ref_resolution = req.ref_resolution,
+            .region = req.region,
+            .region_global_ref = req.region_global_ref,
+            .n_txt = @intCast(@max(ids.len, 1)),
+            .lora_est = lora_est,
+            .te_cached = te_hit_preflight,
+        };
+        const preflight_budget = req_plan.budgetForSize(req.width, req.height);
+        const est_enc_vram = preflight_budget.encode_bytes;
+        const est_dec_vram = preflight_budget.decode_bytes;
+        try vram_plan.checkPreflightWithFitSearch(
+            schedule_mod.ideogram46_sizes,
+            req.width,
+            req.height,
             vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
-            .{
-                .encode_bytes = est_enc_vram,
-                .te_bytes = if (te_hit_preflight != null) 0 else vram_plan.te_lease_bytes,
-                .dit_bytes = est_dit_preflight,
-                .decode_bytes = est_dec_vram,
-            },
+            preflight_budget,
             self.maxPixelsNow(),
             self.maxPixelsNowEdit(),
+            &req_plan,
+            vram_plan.Ideogram46RequestPlan.peakForSize,
             req.vram_shortage,
         );
 
@@ -1214,7 +1183,7 @@ pub const Ideogram46Pipeline = struct {
                 const rdims = if (ri == 0 and req.region != null)
                     RefDims{ .w = work_w, .h = work_h, .needs_resize = false }
                 else
-                    computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                    computeEditRefDimensions(ri, rgb.width, rgb.height, work_w, work_h, req.ref_images.len, req.ref_resolution, req.region == null);
                 const rh: u32 = rdims.h;
                 const rw: u32 = rdims.w;
                 const rgb_01 = if (rdims.needs_resize)
@@ -1298,11 +1267,18 @@ pub const Ideogram46Pipeline = struct {
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats = blk: {
             const est_vram: u64 = self.dit.estimateSessionVramBytesWithAdapters(h_lat, w_lat, cond_n_tokens, ref_latents.items, lora_est) + vram_plan.stage_margin_bytes;
-            try vram_plan.checkPreflight(
+            req_plan.n_txt = cond_n_tokens;
+            req_plan.te_cached = self.te_cache.lookup(ids) != null;
+            try vram_plan.checkPreflightWithFitSearch(
+                schedule_mod.ideogram46_sizes,
+                req.width,
+                req.height,
                 vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
                 .{ .dit_bytes = est_vram, .decode_bytes = est_dec_vram },
                 self.maxPixelsNow(),
                 self.maxPixelsNowEdit(),
+                &req_plan,
+                vram_plan.Ideogram46RequestPlan.peakForSize,
                 req.vram_shortage,
             );
             var dit_attempt: u32 = 0;

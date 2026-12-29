@@ -237,13 +237,13 @@ pub const Flux2Vae = struct {
     /// Estimate total ephemeral VRAM required to decode a `(h_lat * 16) x (w_lat * 16)` image
     /// via stage-streamed, 2D overlapping tiled decoding (`<= 1.35 GiB` at any resolution, `#179`).
     pub fn estimateDecodeVramBytes(self: *const Flux2Vae, h_lat: u32, w_lat: u32) u64 {
-        const limit = @max(@as(u32, 4), self.tile_lat_limit);
-        const tile_h_lat = @min(h_lat, limit);
-        const tile_w_lat = @min(w_lat, limit);
+        const limit: u32 = @max(@as(u32, 4), self.tile_lat_limit);
+        const tile_h_lat: u32 = @min(h_lat, limit);
+        const tile_w_lat: u32 = @min(w_lat, limit);
         const tile_h_img: u64 = @as(u64, tile_h_lat) * 16;
         const tile_w_img: u64 = @as(u64, tile_w_lat) * 16;
-        const tile_elems: u64 = @max(tile_h_img * tile_w_img * 256, @as(u64, tile_h_lat * 2) * (tile_w_lat * 2) * 1536);
-        const full_mid_elems: u64 = @as(u64, h_lat * 2) * (w_lat * 2) * 1536;
+        const tile_elems: u64 = @max(tile_h_img * tile_w_img * 256, @as(u64, tile_h_lat) * 2 * (@as(u64, tile_w_lat) * 2) * 1536);
+        const full_mid_elems: u64 = @as(u64, h_lat) * 2 * (@as(u64, w_lat) * 2) * 1536;
         const max_buf_elems: u64 = @as(u64, limit * 16) * (limit * 16) * 256;
         // Run mid_block whole when its QKV scratch fits inside the bounded tile buffer (`<= 400 MiB`, covers up to 2752x1536).
         const buf_elems: u64 = if (full_mid_elems <= max_buf_elems) @max(tile_elems, full_mid_elems) else tile_elems;
@@ -255,11 +255,11 @@ pub const Flux2Vae = struct {
     /// Estimate total ephemeral VRAM required to encode a `h_img x w_img` image
     /// via stage-streamed, 2D overlapping tiled encoding (`<= 0.70 GiB` at any resolution, `#179`).
     pub fn estimateEncodeVramBytes(self: *const Flux2Vae, h_img: u32, w_img: u32) u64 {
-        const tile_h_lat = @min(h_img / 16, max_tile_lat);
-        const tile_w_lat = @min(w_img / 16, max_tile_lat);
+        const tile_h_lat: u32 = @min(h_img / 16, @as(u32, max_tile_lat));
+        const tile_w_lat: u32 = @min(w_img / 16, @as(u32, max_tile_lat));
         const tile_h_img: u64 = @as(u64, tile_h_lat) * 16;
         const tile_w_img: u64 = @as(u64, tile_w_lat) * 16;
-        const buf_elems: u64 = @max(tile_h_img * tile_w_img * 128, @as(u64, tile_h_lat * 2) * (tile_w_lat * 2) * 1536);
+        const buf_elems: u64 = @max(tile_h_img * tile_w_img * 128, @as(u64, tile_h_lat) * 2 * (@as(u64, tile_w_lat) * 2) * 1536);
         const buf_bytes: u64 = alignUp(buf_elems * @sizeOf(f32), 256);
         const slot_bytes: u64 = alignUp(if (self.enc_layout) |l| l.max_part_bytes else enc_max_part_cap_bytes, 256);
         return 2 * slot_bytes + 3 * buf_bytes + 256;

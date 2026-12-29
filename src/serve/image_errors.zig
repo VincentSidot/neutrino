@@ -44,21 +44,46 @@ const busy_headers = [_]std.http.Header{
     .{ .name = "access-control-allow-origin", .value = "*" },
 };
 
-/// Maps any `image_gen.pipeline.Error` + `details` into its canonical HTTP status, code, and message (`#181`).
-pub fn mapError(err: image_gen.pipeline.Error, details: ErrorDetails, msg_buf: *[256]u8) MappedError {
+fn formatVramTooSmallMessage(msg_buf: *[320]u8, sh: image_gen.vram_plan.VramShortage) []const u8 {
+    if (sh.fits) |f| {
+        if (sh.stage) |st| {
+            return std.mem.print(
+                msg_buf,
+                "requested image size is too large for the memory free now during {s} (need {d} MiB, {d} available). The largest that fits with these proportions is {d}x{d}: ask for that size or smaller.",
+                .{ st.asStr(), sh.need_mib, sh.available_mib, f.w, f.h },
+            ) catch "requested image size is too large for the memory free now";
+        }
+        return std.mem.print(
+            msg_buf,
+            "requested image size is too large for the memory free now (need {d} MiB, {d} available). The largest that fits with these proportions is {d}x{d}: ask for that size or smaller.",
+            .{ sh.need_mib, sh.available_mib, f.w, f.h },
+        ) catch "requested image size is too large for the memory free now";
+    }
+    if (sh.stage) |st| {
+        return std.mem.print(
+            msg_buf,
+            "requested image size is too large for the memory free now during {s} (need {d} MiB, {d} available). Nothing fits in the memory free now.",
+            .{ st.asStr(), sh.need_mib, sh.available_mib },
+        ) catch "requested image size is too large for the memory free now. Nothing fits in the memory free now.";
+    }
+    if (sh.need_mib > 0 or sh.available_mib > 0) {
+        return std.mem.print(
+            msg_buf,
+            "requested image size is too large for the memory free now (need {d} MiB, {d} available). Nothing fits in the memory free now.",
+            .{ sh.need_mib, sh.available_mib },
+        ) catch "requested image size is too large for the memory free now. Nothing fits in the memory free now.";
+    }
+    return "requested image size is too large for the memory free now. Nothing fits in the memory free now.";
+}
+
+/// Maps any `image_gen.pipeline.Error` + `details` into its canonical HTTP status, code, and message (`#181`, `#189`).
+pub fn mapError(err: image_gen.pipeline.Error, details: ErrorDetails, msg_buf: *[320]u8) MappedError {
     const sh = details.vram_shortage;
     return switch (err) {
         error.VramTooSmall => .{
             .status = .insufficient_storage,
             .code = "vram_too_small",
-            .message = if (sh.stage) |st|
-                std.mem.print(
-                    msg_buf,
-                    "requested image size exceeds available GPU VRAM during {s} (need {d} MiB, available {d} MiB)",
-                    .{ st.asStr(), sh.need_mib, sh.available_mib },
-                ) catch "requested image size exceeds available GPU VRAM"
-            else
-                "requested image size exceeds available GPU VRAM",
+            .message = formatVramTooSmallMessage(msg_buf, sh),
             .include_vram_shortage = true,
         },
         error.VramLimitExceeded => .{
@@ -185,6 +210,11 @@ pub fn appendErrorFields(
         if (s.stage) |st| {
             try out.print(gpa, ",\"stage\":\"{s}\"", .{st.asStr()});
         }
+        if (s.fits) |f| {
+            try out.print(gpa, ",\"fits\":{{\"w\":{d},\"h\":{d}}}", .{ f.w, f.h });
+        } else {
+            try out.appendSlice(gpa, ",\"fits\":null");
+        }
     } else if (mapped.include_stage_oom) {
         const s = details.vram_shortage;
         if (s.stage) |st| try out.print(gpa, ",\"stage\":\"{s}\"", .{st.asStr()});
@@ -199,7 +229,7 @@ pub fn formatHttpErrorBody(
     err: image_gen.pipeline.Error,
     details: ErrorDetails,
 ) Allocator.Error!struct { status: std.http.Status, retry_after: bool, body: []u8 } {
-    var msg_buf: [256]u8 = undefined;
+    var msg_buf: [320]u8 = undefined;
     const mapped = mapError(err, details, &msg_buf);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -236,7 +266,7 @@ pub fn writeSseError(
     err: image_gen.pipeline.Error,
     details: ErrorDetails,
 ) Allocator.Error!void {
-    var msg_buf: [256]u8 = undefined;
+    var msg_buf: [320]u8 = undefined;
     const mapped = mapError(err, details, &msg_buf);
     scratch.clearRetainingCapacity();
     try scratch.appendSlice(gpa, "data: {\"type\":\"error\",");
@@ -302,7 +332,27 @@ test "table test: every image error carries identical code and message in plain 
         },
         .{
             .err = error.VramTooSmall,
-            .details = .{ .vram_shortage = .{ .need_mib = 19527, .available_mib = 15455, .max_pixels_now = 4300800, .max_pixels_now_edit = 2073600, .stage = .denoise } },
+            .details = .{ .vram_shortage = .{
+                .need_mib = 19527,
+                .available_mib = 15455,
+                .max_pixels_now = 4300800,
+                .max_pixels_now_edit = 3211264,
+                .stage = .denoise,
+                .fits = .{ .w = 2384, .h = 1344 },
+            } },
+            .expected_code = "vram_too_small",
+            .expected_status = .insufficient_storage,
+        },
+        .{
+            .err = error.VramTooSmall,
+            .details = .{ .vram_shortage = .{
+                .need_mib = 12000,
+                .available_mib = 6000,
+                .max_pixels_now = 0,
+                .max_pixels_now_edit = 0,
+                .stage = .encode,
+                .fits = null,
+            } },
             .expected_code = "vram_too_small",
             .expected_status = .insufficient_storage,
         },
@@ -358,8 +408,19 @@ test "table test: every image error carries identical code and message in plain 
             try std.testing.expectEqual(@as(i64, 1696), po.get("got").?.object.get("h").?.integer);
         }
         if (c.err == error.VramTooSmall) {
-            try std.testing.expectEqual(@as(i64, 2073600), po.get("max_pixels_now_edit").?.integer);
-            try std.testing.expectEqual(@as(i64, 2073600), so.get("max_pixels_now_edit").?.integer);
+            try std.testing.expectEqual(@as(i64, @intCast(c.details.vram_shortage.max_pixels_now_edit)), po.get("max_pixels_now_edit").?.integer);
+            try std.testing.expectEqual(@as(i64, @intCast(c.details.vram_shortage.max_pixels_now_edit)), so.get("max_pixels_now_edit").?.integer);
+            if (c.details.vram_shortage.fits) |f| {
+                try std.testing.expectEqual(@as(i64, f.w), po.get("fits").?.object.get("w").?.integer);
+                try std.testing.expectEqual(@as(i64, f.h), po.get("fits").?.object.get("h").?.integer);
+                try std.testing.expectEqual(@as(i64, f.w), so.get("fits").?.object.get("w").?.integer);
+                try std.testing.expectEqual(@as(i64, f.h), so.get("fits").?.object.get("h").?.integer);
+                try std.testing.expect(std.mem.find(u8, po.get("message").?.string, "The largest that fits with these proportions is 2384x1344: ask for that size or smaller.") != null);
+            } else {
+                try std.testing.expect(po.get("fits").? == .null);
+                try std.testing.expect(so.get("fits").? == .null);
+                try std.testing.expect(std.mem.find(u8, po.get("message").?.string, "Nothing fits in the memory free now.") != null);
+            }
         }
     }
 }

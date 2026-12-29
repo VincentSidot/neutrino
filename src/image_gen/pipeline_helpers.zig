@@ -427,6 +427,43 @@ pub const RefDims = struct {
     needs_resize: bool,
 };
 
+/// Returns `true` when `(src_w, src_h)` and `(dst_w, dst_h)` have the same aspect ratio
+/// within one 16-pixel grid step on the shorter output side (`#189`).
+pub fn sameAspectWithin16(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) bool {
+    if (src_w == 0 or src_h == 0 or dst_w == 0 or dst_h == 0) return false;
+    const lhs: u64 = @as(u64, src_w) * dst_h;
+    const rhs: u64 = @as(u64, dst_w) * src_h;
+    const diff: u64 = if (lhs >= rhs) lhs - rhs else rhs - lhs;
+    return diff <= 16 * @as(u64, @max(src_w, src_h));
+}
+
+/// Computes reference image dimensions for one source in an edit (`#189`).
+/// When `match_first_to_result` is `true` (whole-picture edit, `region == null`),
+/// `ri == 0`, `ref_resolution == 0`, and source and result share the same proportions
+/// within rounding to 16, the first source is taken at the exact result size `(dst_w, dst_h)`
+/// so source and result share the exact same latent grid with zero edge drift.
+/// Secondary sources (`ri > 0`), mismatched proportions, and explicit `ref_resolution > 0`
+/// keep `computeRefDimensions` behavior unchanged.
+pub fn computeEditRefDimensions(
+    ri: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    n_refs: usize,
+    ref_resolution: u32,
+    match_first_to_result: bool,
+) RefDims {
+    if (match_first_to_result and ri == 0 and ref_resolution == 0 and sameAspectWithin16(src_w, src_h, dst_w, dst_h)) {
+        return .{
+            .w = dst_w,
+            .h = dst_h,
+            .needs_resize = (dst_w != src_w or dst_h != src_h),
+        };
+    }
+    return computeRefDimensions(src_w, src_h, n_refs, ref_resolution);
+}
+
 /// Computes reference image dimensions preserving aspect ratio (`w = round(sqrt(res^2 * ratio) / 32) * 32`).
 pub fn computeRefDimensions(src_w: u32, src_h: u32, n_refs: usize, ref_resolution: u32) RefDims {
     const safe_w: u32 = @max(src_w, 16);

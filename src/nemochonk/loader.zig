@@ -15,6 +15,7 @@
 //!     live in one contiguous FP32 GPU buffer (`~16 MiB` VRAM).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const log = std.log.scoped(.nemochonk_loader);
 const cuda = @import("cuda");
 const weights = @import("weights");
@@ -560,6 +561,60 @@ fn mmapG8i8Layer(io: std.Io, full_path: []const u8, expected_layer_id: u32) Erro
     return mapped;
 }
 
+fn madviseWillNeed(ptr: [*]const u8, len: usize) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (len == 0) return;
+    const page: usize = std.heap.page_size_min;
+    const raw: usize = @intFromPtr(ptr);
+    const aligned_raw: usize = raw & ~(page - 1);
+    const delta: usize = raw - aligned_raw;
+    const aligned_ptr: [*]u8 = @ptrFromInt(aligned_raw);
+    _ = std.os.linux.madvise(aligned_ptr, len + delta, std.os.linux.MADV.WILLNEED);
+}
+
+fn issueAsyncReadahead(
+    io: std.Io,
+    tok_emb: []const u8,
+    sf: *const SafetensorsLoader,
+    g8i8_mmaps: *const [num_total_moe_slots]?[]align(std.heap.page_size_min) const u8,
+    is_g8i8: bool,
+) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const mem = weights.mmap.readProcMeminfo(io);
+    const avail_mib = mem.availableMib();
+    // Reserve >= 8 GiB untouched and never exceed half of MemAvailable so async
+    // NVMe readahead overlaps with dense upload without ever risking OOM or swap.
+    if (avail_mib <= 8192) return;
+    var budget: usize = @intCast(@min(avail_mib / 2, avail_mib - 8192) * 1024 * 1024);
+
+    if (tok_emb.len > 0 and budget >= tok_emb.len) {
+        madviseWillNeed(tok_emb.ptr, tok_emb.len);
+        budget -= tok_emb.len;
+    }
+    if (budget == 0) return;
+
+    if (is_g8i8) {
+        var n_mapped: usize = 0;
+        for (g8i8_mmaps) |maybe_mm| {
+            if (maybe_mm != null) n_mapped += 1;
+        }
+        if (n_mapped == 0) return;
+        const per_slot = budget / n_mapped;
+        if (per_slot == 0) return;
+        for (g8i8_mmaps) |maybe_mm| {
+            const mm = maybe_mm orelse continue;
+            madviseWillNeed(mm.ptr, @min(mm.len, per_slot));
+        }
+    } else {
+        if (sf.shards.len == 0) return;
+        const per_shard = budget / sf.shards.len;
+        if (per_shard == 0) return;
+        for (sf.shards) |sh| {
+            madviseWillNeed(sh.mapped.ptr, @min(sh.mapped.len, per_shard));
+        }
+    }
+}
+
 /// Holds `mmap`'d safetensors shards, GPU dense weights, and CPU/GPU expert tables.
 pub const Checkpoint = struct {
     gpa: Allocator,
@@ -687,6 +742,11 @@ pub const Checkpoint = struct {
                 @as(usize, if (opts.load_mtp) num_total_moe_slots else num_moe_blocks),
             });
         }
+
+        // 2c. Kick off non-blocking kernel async NVMe readahead on `tok_embeddings` +
+        //     bounded expert weight window right before dense upload + LoRA merge so
+        //     Request #1 avoids cold major page-fault stalls (`#198`).
+        issueAsyncReadahead(io, tok_emb, &sf, &g8i8_mmaps, g8i8_experts != null);
 
         // 3. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
         var q8_off: usize = 0;

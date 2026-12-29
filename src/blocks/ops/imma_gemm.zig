@@ -55,6 +55,18 @@ pub const Mxfp4TileConfig = struct {
     indirect_rows: bool = false,
 };
 
+/// Compile-time geometry for `BM = 32, BN = 64, BK = 64` Gauss8D-i8-63 (`g8i8`) `IMMA.16832` tiles.
+pub const G8i8TileConfig = struct {
+    /// Inner contraction dimension `K` (must be a multiple of `256`).
+    k_cols: u32,
+    /// N tile width (`64`).
+    bn: u32 = 64,
+    /// Padded SMEM row stride in `u32` words (`20` = `16 + 4` padding).
+    stride_u32: u32 = 20,
+    /// When `true`, activation rows are gathered via `smem_rows[0..32]` instead of `row_base + r`.
+    indirect_rows: bool = false,
+};
+
 inline fn barSync() void {
     if (comptime builtin.cpu.arch == .nvptx64) {
         asm volatile ("bar.sync 0;" ::: .{ .memory = true });
@@ -452,6 +464,129 @@ pub inline fn gemmMxfp4Imma(
             smem_sb[sb_off + 2 * k + 1] = decodeMxfp4x4(ww[k] >> 16);
         }
         smem_ws[whalf * 64 + wr] = e8m0HalfScale(s_base[@as(usize, gn) * n_blocks + blk0 + whalf]);
+
+        // 3. Stage X per-32 scales
+        if (tid < 64) {
+            const half: u32 = tid >> 5;
+            const r: u32 = tid & 31;
+            const row_r: u32 = if (comptime cfg.indirect_rows) smem_rows[r] else (row_base + r);
+            smem_xs[half * 64 + r] = if (r < t_cnt) x_sc[@as(usize, row_r) * n_blocks + blk0 + half] else 0.0;
+        }
+
+        barSync();
+        mmaWaveK64(1, cfg.stride_u32, smem_sa, smem_sb, smem_xs, smem_ws, warp_m, warp_n, group, tid4, &acc);
+        barSync();
+    }
+
+    return acc[0];
+}
+
+/// Branchless two's-complement per-byte negation for strictly non-zero positive `u8`
+/// weights (`[6..63]` in `g8i8` `codebook_v2`, matching `quant.g8i8.applySign4NonZero`).
+pub inline fn applySign4NonZero(w: u32, s4: u32) u32 {
+    const m = (s4 *% 0x0020_4081) & 0x0101_0101;
+    const mask = m *% 0xff;
+    return (w ^ mask) +% m;
+}
+
+inline fn decodeG8Pair8Fast(
+    smem_lut: [*]addrspace(.shared) const @Vector(2, u32),
+    idx: u32,
+    sign: u32,
+) [2]u32 {
+    const pair = smem_lut[idx];
+    return .{
+        applySign4NonZero(pair[0], sign & 0x0f),
+        applySign4NonZero(pair[1], (sign >> 4) & 0x0f),
+    };
+}
+
+/// Executes the complete `BM = 32, BN = 64, BK = 64` `IMMA.16832` Gauss8D-i8-63 (`g8i8`)
+/// contraction loop (`k_cols / 64` tiles, coalesced `LDG.E.64` weight loads + SMEM codebook
+/// decode + per-256 F16 weight scaling), returning the thread's `[4][4]f32` accumulator tile.
+pub inline fn gemmG8i8Imma(
+    comptime cfg: G8i8TileConfig,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_sb: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_ws: [*]addrspace(.shared) f32,
+    smem_rows: [*]addrspace(.shared) const u32,
+    smem_lut: [*]addrspace(.shared) const @Vector(2, u32),
+    w_codes_base: [*]const u8,
+    s_base: [*]align(2) const u16,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    cta_n: u32,
+    row_base: u32,
+    t_cnt: u32,
+    tid: u32,
+) [4][4]f32 {
+    @setFloatMode(.optimized);
+    comptime std.debug.assert(cfg.k_cols % 256 == 0);
+    comptime std.debug.assert(cfg.bn == 64);
+
+    const k_v4: u32 = cfg.k_cols >> 4;
+    const n_blocks: u32 = cfg.k_cols >> 5;
+    const n_k64: u32 = cfg.k_cols >> 6;
+    const n_g8_blocks: usize = cfg.k_cols >> 8;
+    const w_row_bytes: usize = cfg.k_cols >> 2;
+
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp_id >> 1) * 16;
+    const warp_n: u32 = (warp_id & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const V4 = @Vector(4, u32);
+    const V2 = @Vector(2, u32);
+    const x_v4: [*]const V4 = @ptrCast(@alignCast(x_q8));
+    const ar: u32 = tid >> 2;
+    const ac4: u32 = tid & 3;
+    const wr: u32 = tid >> 1;
+    const whalf: u32 = tid & 1;
+    const gn: u32 = cta_n + wr;
+    const row_ar: u32 = if (comptime cfg.indirect_rows) smem_rows[ar] else (row_base + ar);
+
+    var acc: [1][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    var k_tile: u32 = 0;
+    while (k_tile < n_k64) : (k_tile += 1) {
+        const blk0: u32 = k_tile * 2;
+
+        // 1. Load X tile (`32 x 64` i8) via `LDG.E.128`
+        const va: V4 = if (ar < t_cnt)
+            x_v4[@as(usize, row_ar) * k_v4 + k_tile * 4 + ac4]
+        else
+            @splat(0);
+        const sa_off = ar * cfg.stride_u32 + ac4 * 4;
+        smem_sa[sa_off + 0] = va[0];
+        smem_sa[sa_off + 1] = va[1];
+        smem_sa[sa_off + 2] = va[2];
+        smem_sa[sa_off + 3] = va[3];
+
+        // 2. Load + decode `64 x 64` g8i8 weights (`1` coalesced `LDG.E.64`/thread = 32 weights)
+        const cw: [2]u32 = @as(*align(8) const V2, @ptrCast(@alignCast(
+            w_codes_base + @as(usize, gn) * w_row_bytes + @as(usize, k_tile) * 16 + @as(usize, whalf) * 8,
+        ))).*;
+        const sb_off = wr * cfg.stride_u32 + whalf * 8;
+        const p0 = decodeG8Pair8Fast(smem_lut, cw[0] & 0xff, (cw[0] >> 8) & 0xff);
+        smem_sb[sb_off + 0] = p0[0];
+        smem_sb[sb_off + 1] = p0[1];
+        const p1 = decodeG8Pair8Fast(smem_lut, (cw[0] >> 16) & 0xff, (cw[0] >> 24) & 0xff);
+        smem_sb[sb_off + 2] = p1[0];
+        smem_sb[sb_off + 3] = p1[1];
+        const p2 = decodeG8Pair8Fast(smem_lut, cw[1] & 0xff, (cw[1] >> 8) & 0xff);
+        smem_sb[sb_off + 4] = p2[0];
+        smem_sb[sb_off + 5] = p2[1];
+        const p3 = decodeG8Pair8Fast(smem_lut, (cw[1] >> 16) & 0xff, (cw[1] >> 24) & 0xff);
+        smem_sb[sb_off + 6] = p3[0];
+        smem_sb[sb_off + 7] = p3[1];
+
+        // 1 F16 weight scale per 256 weights (= per 4 `k_tile`s); refresh on every 4th tile.
+        if ((k_tile & 3) == 0) {
+            smem_ws[whalf * 64 + wr] = f16ToF32(s_base[@as(usize, gn) * n_g8_blocks + (k_tile >> 2)]);
+        }
 
         // 3. Stage X per-32 scales
         if (tid < 64) {
@@ -1793,4 +1928,23 @@ test "e8m0HalfScale and dp4a CPU twins match exact arithmetic" {
         (@as(u32, @as(u8, @bitCast(@as(i8, 7)))) << 24);
     const expected: i32 = 100 + (-12 * 10) + (6 * -20) + (-3 * 5) + (4 * 7);
     try std.testing.expectEqual(expected, dp4a(a, b, 100));
+}
+
+test "applySign4NonZero is bit-exact for all non-zero magnitudes [6..63] and sign masks [0..15]" {
+    for (0..16) |s4| {
+        for ([_]u8{ 6, 17, 31, 63 }) |b0| {
+            for ([_]u8{ 7, 42, 63 }) |b1| {
+                const b2: u8 = if ((b0 & 1) == 0) 9 else 55;
+                const b3: u8 = if ((b1 & 1) == 0) 63 else 12;
+                const w: u32 = @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+                const got = applySign4NonZero(w, @intCast(s4));
+                const bytes = [4]u8{ b0, b1, b2, b3 };
+                inline for (0..4) |k| {
+                    const got_i8: i8 = @bitCast(@as(u8, @truncate(got >> (8 * k))));
+                    const want_i8: i8 = if (((s4 >> k) & 1) != 0) -@as(i8, @intCast(bytes[k])) else @as(i8, @intCast(bytes[k]));
+                    try std.testing.expectEqual(want_i8, got_i8);
+                }
+            }
+        }
+    }
 }

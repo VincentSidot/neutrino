@@ -5258,8 +5258,8 @@ export fn g8i8HotW1PrefillKernel(
     var ws: f32 = 0.0;
     if (lane < 24) {
         const cw: [2]u32 = @as(*align(8) const @Vector(2, u32), @ptrCast(@alignCast(w_row + @as(usize, lane) * 8))).*;
-        const d0 = quant.g8i8.decodeSub16(&smem_g8_lut, cw[0]);
-        const d1 = quant.g8i8.decodeSub16(&smem_g8_lut, cw[1]);
+        const d0 = quant.g8i8.decodeSub16Fast(&smem_g8_lut, cw[0]);
+        const d1 = quant.g8i8.decodeSub16Fast(&smem_g8_lut, cw[1]);
         inline for (0..4) |k| w_dec[k] = d0[k];
         inline for (0..4) |k| w_dec[4 + k] = d1[k];
         ws = @floatCast(s_row[lane >> 3]);
@@ -5345,7 +5345,7 @@ export fn g8i8HotW2PrefillKernel(
                 var s2: i32 = 0;
                 var s3: i32 = 0;
                 inline for (0..2) |sub| {
-                    const d = quant.g8i8.decodeSub16(&smem_g8_lut, cw[half * 2 + sub]);
+                    const d = quant.g8i8.decodeSub16Fast(&smem_g8_lut, cw[half * 2 + sub]);
                     inline for (0..4) |k| {
                         const off = sub * 4 + k;
                         s0 = dp4a(d[k], xq0[off], s0);
@@ -5386,6 +5386,160 @@ export fn g8i8HotW2PrefillKernel(
                 const tk3 = flat_toks[s_cur + 3];
                 hot_out[(@as(usize, tk3 >> 4) * 10 + @as(usize, tk3 & 15)) * 768 + row] = d3;
             }
+        }
+    }
+}
+
+/// `IMMA.16832` INT8 Tensor Core `g8i8` `w1` (`768 -> 4096`) + `clamped_relu2(16.0)`
+/// over flat `BM = 32, BN = 64, BK = 64` expert-token tiles (`0` spills!).
+/// Decodes `g8i8` weights ONCE per `32`-token tile via coalesced `LDG.E.64` + SMEM LUT!
+/// `tile_descs[t] = (slot_start << 15) | ((cnt - 1) << 10) | u`.
+/// Grid: `(64, n_tiles, 1)`, Block: `(128, 1, 1)`.
+export fn g8i8HotW1ImmaKernel(
+    slab_pool: [*]const u8,
+    uniq_slabs: [*]const u32,
+    tile_descs: [*]const u32,
+    flat_toks: [*]const u32, // packed `(tok << 4) | kslot`
+    x_q8: [*]const u32, // [R * 192] (RHT-256 rotated Q8_0)
+    x_sc: [*]const f32, // [R * 24]
+    h1_out: [*]f32, // [max_wave_slots * 4096]
+    slot_base: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tid: u32 = @workItemId(0);
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp_id >> 1) * 16;
+    const warp_n: u32 = (warp_id & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+    const cta_n: u32 = @workGroupId(0) * imma_bn;
+
+    const desc = tile_descs[@workGroupId(1)];
+    const u: u32 = desc & 0x3ff;
+    const t_cnt: u32 = ((desc >> 10) & 0x1f) + 1;
+    const s0: u32 = desc >> 15;
+
+    quant.g8i8.stageLut(&smem_g8_lut, tid, 128);
+    if (tid < 32) {
+        smem_imma_toks[tid] = if (tid < t_cnt) (flat_toks[s0 + tid] >> 4) else 0;
+    }
+    prim.barSync();
+
+    const slab_idx = uniq_slabs[u];
+    const base = slab_pool + @as(usize, slab_idx) * g8_slab_bytes;
+    const s_base: [*]align(2) const u16 = @ptrCast(@alignCast(base + g8_w1_scales_off));
+    const acc = ops.imma_gemm.gemmG8i8Imma(
+        .{ .k_cols = 768, .bn = imma_bn, .stride_u32 = imma_stride_u32, .indirect_rows = true },
+        &smem_imma_sa,
+        &smem_imma_sb,
+        &smem_imma_xs,
+        &smem_imma_ws,
+        &smem_imma_toks,
+        &smem_g8_lut,
+        base + g8_w1_codes_off,
+        s_base,
+        x_q8,
+        x_sc,
+        cta_n,
+        0,
+        t_cnt,
+        tid,
+    );
+
+    const r0 = warp_m + group;
+    const r1 = r0 + 8;
+    const local_s0: usize = @as(usize, s0 - slot_base);
+    inline for (0..4) |ni| {
+        const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+        const c1 = c0 + 1;
+        if (r0 < t_cnt) {
+            const off = (local_s0 + r0) * 4096;
+            h1_out[off + c0] = clampedRelu2(acc[ni][0]);
+            h1_out[off + c1] = clampedRelu2(acc[ni][1]);
+        }
+        if (r1 < t_cnt) {
+            const off = (local_s0 + r1) * 4096;
+            h1_out[off + c0] = clampedRelu2(acc[ni][2]);
+            h1_out[off + c1] = clampedRelu2(acc[ni][3]);
+        }
+    }
+}
+
+/// `IMMA.16832` INT8 Tensor Core `g8i8` `w2` (`4096 -> 768`) over flat `BM = 32, BN = 64, BK = 64`
+/// expert-token tiles (`0` spills!), writing deterministic unscaled outputs to
+/// `hot_out[(tok * 10 + kslot) * 768 + row]`.
+/// Grid: `(12, n_tiles, 1)`, Block: `(128, 1, 1)`.
+export fn g8i8HotW2ImmaKernel(
+    slab_pool: [*]const u8,
+    uniq_slabs: [*]const u32,
+    tile_descs: [*]const u32,
+    flat_toks: [*]const u32, // packed `(tok << 4) | kslot`
+    h1_q8: [*]const u32, // [max_wave_slots * 1024] (RHT-256 rotated Q8_0)
+    h1_sc: [*]const f32, // [max_wave_slots * 128]
+    hot_out: [*]f32, // [R * 10 * 768]
+    slot_base: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tid: u32 = @workItemId(0);
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp_id >> 1) * 16;
+    const warp_n: u32 = (warp_id & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+    const cta_n: u32 = @workGroupId(0) * imma_bn;
+
+    const desc = tile_descs[@workGroupId(1)];
+    const u: u32 = desc & 0x3ff;
+    const t_cnt: u32 = ((desc >> 10) & 0x1f) + 1;
+    const s0: u32 = desc >> 15;
+    const local_s0: u32 = s0 - slot_base;
+
+    quant.g8i8.stageLut(&smem_g8_lut, tid, 128);
+    prim.barSync();
+
+    const slab_idx = uniq_slabs[u];
+    const base = slab_pool + @as(usize, slab_idx) * g8_slab_bytes;
+    const s_base: [*]align(2) const u16 = @ptrCast(@alignCast(base + g8_w2_scales_off));
+    const acc = ops.imma_gemm.gemmG8i8Imma(
+        .{ .k_cols = 4096, .bn = imma_bn, .stride_u32 = imma_stride_u32, .indirect_rows = false },
+        &smem_imma_sa,
+        &smem_imma_sb,
+        &smem_imma_xs,
+        &smem_imma_ws,
+        &smem_imma_toks,
+        &smem_g8_lut,
+        base + g8_w2_codes_off,
+        s_base,
+        h1_q8,
+        h1_sc,
+        cta_n,
+        local_s0,
+        t_cnt,
+        tid,
+    );
+
+    const r0 = warp_m + group;
+    const r1 = r0 + 8;
+    const dst0: usize = if (r0 < t_cnt) blk: {
+        const tk = flat_toks[s0 + r0];
+        break :blk (@as(usize, tk >> 4) * 10 + @as(usize, tk & 15)) * 768;
+    } else 0;
+    const dst1: usize = if (r1 < t_cnt) blk: {
+        const tk = flat_toks[s0 + r1];
+        break :blk (@as(usize, tk >> 4) * 10 + @as(usize, tk & 15)) * 768;
+    } else 0;
+    inline for (0..4) |ni| {
+        const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+        const c1 = c0 + 1;
+        if (r0 < t_cnt) {
+            hot_out[dst0 + c0] = acc[ni][0];
+            hot_out[dst0 + c1] = acc[ni][1];
+        }
+        if (r1 < t_cnt) {
+            hot_out[dst1 + c0] = acc[ni][2];
+            hot_out[dst1 + c1] = acc[ni][3];
         }
     }
 }

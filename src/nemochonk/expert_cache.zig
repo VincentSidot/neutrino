@@ -152,10 +152,16 @@ fn repackG8i8MatrixToSoa(dst_codes: []u8, dst_scales: []u8, src: [*]const u8, n_
     const row_in_bytes = n_blks * 66;
     const row_code_bytes = n_blks * 64;
     const row_scale_bytes = n_blks * 2;
+    const scales_bytes = n_rows * row_scale_bytes;
+    std.debug.assert(scales_bytes <= 24_576 and dst_scales.len == scales_bytes);
+    // Stage 2-byte scales in L1d stack RAM while streaming 64-byte code blocks
+    // sequentially to write-combined pinned memory (`dst_codes`), avoiding WC stream
+    // flushes 786 KiB apart, then flush `sc_tmp` sequentially once into `dst_scales`.
+    var sc_tmp: [24_576]u8 = undefined;
     for (0..n_rows) |r| {
         const s_row = src + r * row_in_bytes;
         const dc_row = dst_codes[r * row_code_bytes ..][0..row_code_bytes];
-        const ds_row = dst_scales[r * row_scale_bytes ..][0..row_scale_bytes];
+        const ds_row = sc_tmp[r * row_scale_bytes ..][0..row_scale_bytes];
         for (0..n_blks) |b| {
             const sb = s_row + b * 66;
             ds_row[b * 2] = sb[0];
@@ -163,6 +169,7 @@ fn repackG8i8MatrixToSoa(dst_codes: []u8, dst_scales: []u8, src: [*]const u8, n_
             @memcpy(dc_row[b * 64 ..][0..64], sb[2..66]);
         }
     }
+    @memcpy(dst_scales, sc_tmp[0..scales_bytes]);
 }
 
 /// Repacks one `g8i8` expert from disk AoS `[scale(2B), codes(64B)]` into contiguous
@@ -521,6 +528,54 @@ pub const Policy = struct {
         return ok;
     }
 
+    /// Finds an unoccupied, non-ring, non-in-flight cache slab for `(moe_slot, expert_id)`
+    /// without mutating policy state (returns `null` if full, already hot, or pending).
+    pub fn findFreeSlab(self: *const Policy, moe_slot: u8, expert_id: u16) ?u32 {
+        return switch (self.core) {
+            inline else => |*c| blk: {
+                if (c.num_cache_slabs == 0) break :blk null;
+                if (c.slab_map[moe_slot][expert_id] != cold_sentinel) break :blk null;
+                if (c.isPending(moe_slot, expert_id)) break :blk null;
+                if (c.freeRegularSlabs() == 0 or c.total_slabs == 0) break :blk null;
+                const n = c.total_slabs;
+                const start = c.filledSlabs() % n;
+                var off: u32 = 0;
+                while (off < n) : (off += 1) {
+                    const i = (start + off) % n;
+                    if (c.slab_is_ring[i] or c.slab_in_flight[i]) continue;
+                    if (!c.slab_owners[i].valid) break :blk i;
+                }
+                break :blk null;
+            },
+        };
+    }
+
+    /// Commits a previously unoccupied `slab_idx` returned by `findFreeSlab` as hot for
+    /// `(moe_slot, expert_id)` after an in-stream GPU `copyDtoDAsync` completes.
+    pub fn commitFreeSlab(self: *Policy, slab_idx: u32, moe_slot: u8, expert_id: u16) void {
+        switch (self.core) {
+            inline else => |*c| {
+                std.debug.assert(slab_idx < c.total_slabs and !c.slab_owners[slab_idx].valid);
+                std.debug.assert(!c.slab_is_ring[slab_idx] and !c.slab_in_flight[slab_idx]);
+                const is_pri = (moe_slot == mtp_moe_slot);
+                c.slab_owners[slab_idx] = .{
+                    .moe_slot = moe_slot,
+                    .expert_id = expert_id,
+                    .valid = true,
+                };
+                c.slab_is_priority[slab_idx] = is_pri;
+                c.slab_map[moe_slot][expert_id] = @intCast(slab_idx);
+                if (is_pri) {
+                    c.filled_priority += 1;
+                } else {
+                    c.filled_regular += 1;
+                }
+                c.async_promoted += 1;
+            },
+        }
+        self.syncView();
+    }
+
     /// Collects and sorts (descending by `prefill_scores`) all cold experts touched in prefill.
     pub fn collectPrefillWarmStart(self: *const Policy, out_buf: []Candidate) usize {
         return switch (self.core) {
@@ -825,6 +880,25 @@ pub const ExpertCache = struct {
         return switch (self.gpu) {
             inline else => |*g| g.recordColdRingComp(compute_stream, ring_pos),
         };
+    }
+
+    /// Directly promotes an already-staged GPU expert slab (`src_dev`) into a free
+    /// backbone slab via `copyDtoDAsync` on `compute_stream` (936 GB/s HBM, zero extra
+    /// mmap read, repack, or PCIe DMA) and registers `(moe_slot, expert_id)` resident.
+    pub fn tryDirectPromoteDtoD(
+        self: *ExpertCache,
+        src_dev: DevicePtr,
+        moe_slot: u8,
+        expert_id: u16,
+        compute_stream: cuda.Stream,
+    ) cuda.Error!bool {
+        if (self.slab_pool == 0) return false;
+        const slab_idx = self.policy.findFreeSlab(moe_slot, expert_id) orelse return false;
+        const slab_bytes: usize = if (self.is_g8i8) g8i8_slab_bytes else slab_total_bytes;
+        const dst_dev = self.slab_pool + @as(usize, slab_idx) * slab_bytes;
+        try cuda.memory.copyDtoDAsync(dst_dev, src_dev, slab_bytes, compute_stream);
+        self.policy.commitFreeSlab(slab_idx, moe_slot, expert_id);
+        return true;
     }
 
     /// Dynamically shrinks or grows the GPU slab pool for `VramArbiter` while preserving

@@ -264,6 +264,8 @@ const Kernels = struct {
     g8i8_hot_w2_split_batch: cuda.Function,
     g8i8_hot_w1_prefill: cuda.Function,
     g8i8_hot_w2_prefill: cuda.Function,
+    g8i8_hot_w1_imma: cuda.Function,
+    g8i8_hot_w2_imma: cuda.Function,
 };
 
 /// Pure-Zig Hybrid GPU/CPU inference engine for `NemoChonk-Nano-95B-A7B`.
@@ -477,6 +479,8 @@ pub const NemoChonkEngine = struct {
             .g8i8_hot_w2_split_batch = try module.function("g8i8HotW2SplitBatchKernel"),
             .g8i8_hot_w1_prefill = try module.function("g8i8HotW1PrefillKernel"),
             .g8i8_hot_w2_prefill = try module.function("g8i8HotW2PrefillKernel"),
+            .g8i8_hot_w1_imma = try module.function("g8i8HotW1ImmaKernel"),
+            .g8i8_hot_w2_imma = try module.function("g8i8HotW2ImmaKernel"),
         };
         const dsa_k = try dsa_mod.DsaKernels.load(&module);
 

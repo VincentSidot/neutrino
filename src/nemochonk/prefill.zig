@@ -18,11 +18,16 @@ const log = std.log.scoped(.nemochonk_prefill);
 const cuda = @import("cuda");
 const engine_mod = @import("engine.zig");
 const loader_mod = @import("loader.zig");
-const cache_mod = @import("expert_cache.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 const dflash_hooks = @import("dflash_hooks.zig");
 const prefill_super = @import("prefill_super.zig");
+const prefill_moe = @import("prefill_moe.zig");
+
+/// One bounded CSR expert wave slice (`slot_limit - slot_base <= max_hot_wave_slots`).
+pub const ExpertWave = prefill_moe.ExpertWave;
+/// Slices CSR expert ranges into waves bounded to `<= max_wave_slots` slots (`#168`).
+pub const nextPrefillWave = prefill_moe.nextPrefillWave;
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -51,7 +56,7 @@ pub const max_hot_wave_slots: u32 = 2048;
 /// Minimum tokens routed to a cold expert to be eligible for ring-buffered PCIe GPU streaming.
 const default_stream_min_cnt: u32 = 8;
 /// Number of ring-buffered PCIe streaming slabs (`4 × 3.19 MiB = 12.75 MiB` VRAM).
-const num_stream_slabs: usize = 4;
+pub const num_stream_slabs: usize = 4;
 
 /// Optional visual embedding overrides for multimodal prefill (`#128`).
 /// Each occurrence of `image_token_id` (`10`, `[IMG]`) in `prompt_ids` is
@@ -625,17 +630,25 @@ fn routeAndDispatchPrefillMoE(
             n_stream += 1;
         }
     } else if (effective_pcie_min > 1) {
+        const is_g8 = eng.ckpt.is_g8i8;
+        const cpu_base_ms: f32 = if (is_g8) 0.065 else 0.085;
+        const cpu_tok_ms: f32 = if (is_g8) 0.012 else 0.015;
         var rem_cpu_ms: f32 = 0.0;
         for (cold_list[0..n_cold_total]) |c| {
-            rem_cpu_ms += 0.085 + 0.015 * @as(f32, @floatFromInt(c.cnt));
+            rem_cpu_ms += cpu_base_ms + cpu_tok_ms * @as(f32, @floatFromInt(c.cnt));
         }
         var gpu_stream_ms: f32 = 0.0;
         for (cold_list[0..n_cold_total]) |c| {
             if (c.cnt < effective_pcie_min) break;
-            const c_cpu_ms = 0.085 + 0.015 * @as(f32, @floatFromInt(c.cnt));
-            // Empirically calibrated on RTX 3090 (`#138`/`#139`): `0.28 ms` on pinned L2 hit,
-            // `0.58 ms` on unpinned mmap pack+DMA so 8-core CPU and PCIe finish together!
-            const slab_pcie_ms: f32 = if (eng.cache.l2.lookup(moe_slot, c.eid) != null) 0.28 else 0.58;
+            const c_cpu_ms = cpu_base_ms + cpu_tok_ms * @as(f32, @floatFromInt(c.cnt));
+            // Empirically calibrated on RTX 3090 (`#138`/`#139`/`#198`):
+            // g8i8 (1.55 MiB) transfers in `0.14 ms` (L2) / `0.28 ms` (mmap repack);
+            // MXFP4 (3.19 MiB) transfers in `0.28 ms` (L2) / `0.58 ms` (mmap pack).
+            const l2_hit = eng.cache.l2.lookup(moe_slot, c.eid) != null;
+            const slab_pcie_ms: f32 = if (is_g8)
+                (if (l2_hit) 0.14 else 0.28)
+            else
+                (if (l2_hit) 0.28 else 0.58);
             const next_gpu_ms = gpu_stream_ms + slab_pcie_ms;
             if (next_gpu_ms > rem_cpu_ms - c_cpu_ms) break;
             gpu_stream_ms = next_gpu_ms;
@@ -773,235 +786,6 @@ fn routeAndDispatchPrefillMoE(
         .n_stream = n_stream,
         .n_cold_jobs = n_cold_cpu,
     };
-}
-
-/// Stages one cold expert `s` onto `ws.copy_stream` (overlapped with `eng.stream` compute!).
-/// Fast-paths via `eng.cache.l2` (`#138`, zero-CPU `12.54 GB/s` direct pinned DMA) when enabled.
-fn stageAndCopyColdExpert(eng: *NemoChonkEngine, ws: *PrefillWorkspace, moe_slot: u8, s: usize, stats: *PrefillStats) cuda.Error!void {
-    const slot = s & (num_stream_slabs - 1);
-    // Zero-CPU direct DMA fast-path if already resident in pinned L2 (`#138`), without
-    // polluting L2 with one-shot cold prefill experts!
-    if (eng.cache.l2.lookup(moe_slot, ws.stream_eids[s])) |pinned| {
-        eng.cache.l2.hits += 1;
-        if (ws.comp_armed[slot]) {
-            try ws.copy_stream.waitEvent(ws.ev_comp_done[slot]);
-        }
-        try cuda.memory.copyHtoDAsync(ws.d_stream_slabs[slot], pinned, ws.copy_stream);
-        try ws.ev_h2d_done[slot].record(ws.copy_stream);
-        ws.h2d_armed[slot] = false;
-        return;
-    }
-    if (ws.h2d_armed[slot]) {
-        const ts0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-        try ws.ev_h2d_done[slot].synchronize();
-        const ts1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-        if (ts1 > ts0) stats.stream_sync_us += @intCast(@divTrunc(ts1 - ts0, 1000));
-    }
-    const dst = ws.host_buf[ws.h_stream_off[slot]..][0..slab_total_bytes];
-    const ptrs = ws.stream_ptrs[s];
-    if (ws.comp_armed[slot]) {
-        try ws.copy_stream.waitEvent(ws.ev_comp_done[slot]);
-    }
-    const tm0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-    if (eng.ckpt.is_g8i8) {
-        try cache_mod.streamPackG8i8ExpertHtoD(
-            ws.d_stream_slabs[slot],
-            dst[0..loader_mod.g8i8_slab_bytes],
-            eng.ckpt.g8i8_experts.?[moe_slot][ws.stream_eids[s]],
-            ws.copy_stream,
-        );
-    } else {
-        // 4-chunk pipelined pack + async HtoD DMA so PCIe Copy Engine starts after 768 KiB!
-        try cache_mod.streamPackExpertHtoD(ws.d_stream_slabs[slot], dst, ptrs, ws.copy_stream);
-    }
-    const tm1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-    if (tm1 > tm0) stats.stream_memcpy_us += @intCast(@divTrunc(tm1 - tm0, 1000));
-    try ws.ev_h2d_done[slot].record(ws.copy_stream);
-    ws.h2d_armed[slot] = true;
-}
-
-/// Launches tile-chunked `IMMA.16832` MXFP4 `w1 -> quant -> w2` across `h_tiles[t_beg..t_end]`
-/// bounded strictly to `<= max_hot_wave_slots` (`2048`) slots per wave (`#139` safe even at `R = 8192`).
-fn launchImmaTileWaves(
-    eng: *NemoChonkEngine,
-    ws: *PrefillWorkspace,
-    slab_pool: DevicePtr,
-    h_tiles: []const u32,
-    t_beg_all: u32,
-    t_end_all: u32,
-) cuda.Error!void {
-    var t_cur: u32 = t_beg_all;
-    while (t_cur < t_end_all) {
-        const first_desc = h_tiles[t_cur];
-        const slot_base: u32 = first_desc >> 15;
-        var t_next: u32 = t_cur + 1;
-        var wave_end: u32 = slot_base + (((first_desc >> 10) & 0x1f) + 1);
-        while (t_next < t_end_all) {
-            const d = h_tiles[t_next];
-            const end_s = (d >> 15) + (((d >> 10) & 0x1f) + 1);
-            if (end_s - slot_base > max_hot_wave_slots) break;
-            wave_end = end_s;
-            t_next += 1;
-        }
-        const n_wave_tiles = t_next - t_cur;
-        const n_wave_slots = wave_end - slot_base;
-        const d_tiles = ws.d_hot_tiles + @as(usize, t_cur) * 4;
-
-        try cuda.launch(eng.k.mxfp4_hot_w1_imma, .{
-            .grid = .{ .x = 64, .y = n_wave_tiles },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ slab_pool, ws.d_hot_slabs, d_tiles, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, slot_base });
-
-        try eng.launchQuantQ8(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
-
-        try cuda.launch(eng.k.mxfp4_hot_w2_imma, .{
-            .grid = .{ .x = 12, .y = n_wave_tiles },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ slab_pool, ws.d_hot_slabs, d_tiles, ws.d_hot_toks, ws.d_hot_h1_q8, ws.d_hot_h1_sc, ws.d_hot_out, slot_base });
-
-        t_cur = t_next;
-    }
-}
-
-/// One bounded CSR expert wave slice (`slot_limit - slot_base <= max_hot_wave_slots`).
-pub const ExpertWave = struct {
-    u_base: u32,
-    n_u: u32,
-    slot_base: u32,
-    slot_limit: u32,
-};
-
-/// Slices CSR expert ranges `offsets[u_cur .. u_end_all]` into waves strictly
-/// bounded to `<= max_wave_slots` slots so `d_hot_h1*` never overflows even when
-/// a single expert receives `> 2048` tokens in a `2049..8192`-token super-chunk (`#168`).
-pub fn nextPrefillWave(
-    offsets: []const u32,
-    u_end_all: u32,
-    u_cur: *u32,
-    slot_cur: *u32,
-    max_wave_slots: u32,
-) ?ExpertWave {
-    while (u_cur.* < u_end_all) {
-        const exp_end = offsets[u_cur.* + 1];
-        if (slot_cur.* >= exp_end) {
-            u_cur.* += 1;
-            if (u_cur.* < u_end_all) slot_cur.* = offsets[u_cur.*];
-            continue;
-        }
-        const slot_base = slot_cur.*;
-        const u_base = u_cur.*;
-        if (exp_end - slot_base > max_wave_slots) {
-            const limit = slot_base + max_wave_slots;
-            slot_cur.* = limit;
-            return .{ .u_base = u_base, .n_u = 1, .slot_base = slot_base, .slot_limit = limit };
-        }
-        var u_end = u_base + 1;
-        while (u_end < u_end_all and (offsets[u_end + 1] - slot_base) <= max_wave_slots) {
-            u_end += 1;
-        }
-        const limit = offsets[u_end];
-        u_cur.* = u_end;
-        slot_cur.* = limit;
-        return .{ .u_base = u_base, .n_u = u_end - u_base, .slot_base = slot_base, .slot_limit = limit };
-    }
-    return null;
-}
-
-/// Launches `w1 -> quant -> w2` across CSR experts `[u_beg .. u_end_all)` using
-/// `slab_pool` with every wave strictly bounded to `<= max_hot_wave_slots` (`#168`).
-fn launchScalarMoePrefillWaves(
-    eng: *NemoChonkEngine,
-    ws: *PrefillWorkspace,
-    slab_pool: DevicePtr,
-    h_offsets: []const u32,
-    u_beg: u32,
-    u_end_all: u32,
-) cuda.Error!void {
-    const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
-    const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
-    var u_cur: u32 = u_beg;
-    var slot_cur: u32 = h_offsets[u_beg];
-    while (nextPrefillWave(h_offsets, u_end_all, &u_cur, &slot_cur, max_hot_wave_slots)) |w| {
-        const n_wave_slots = w.slot_limit - w.slot_base;
-        try cuda.launch(k_w1_p, .{
-            .grid = .{ .x = 1024, .y = w.n_u },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, w.u_base, w.slot_base, w.slot_limit });
-
-        try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
-
-        try cuda.launch(k_w2_p, .{
-            .grid = .{ .x = 192, .y = w.n_u },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_hot_h1_q8, ws.d_hot_h1_sc, ws.d_hot_out, w.u_base, w.slot_base, w.slot_limit });
-    }
-}
-
-/// Streams `n_stream` heavy cold experts via 4-slab ring PCIe DMA on `ws.copy_stream`
-/// overlapped with `mxfp4HotW1/W2Prefill` on `eng.stream` AND CPU `CpuMxfp4Pool`!
-/// Assumes the first `min(4, n_stream)` experts were already pre-staged before Mixer!
-fn launchStreamedColdExperts(
-    eng: *NemoChonkEngine,
-    ws: *PrefillWorkspace,
-    moe_slot: u8,
-    n_tok: u32,
-    n_uniq_hot: u32,
-    n_stream: u32,
-    stats: *PrefillStats,
-) cuda.Error!void {
-    if (n_stream == 0) return;
-
-    const h_base = ws.host_buf[ws.h_hot_off..];
-    const h_offsets: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_offsets..][0 .. (num_experts + 1) * 4]));
-    const h_tiles: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_tiles..][0 .. ws.max_hot_tiles * 4]));
-
-    for (0..n_stream) |s| {
-        const slot = s & (num_stream_slabs - 1);
-        try eng.stream.waitEvent(ws.ev_h2d_done[slot]);
-
-        const d_slab = ws.d_stream_slabs[slot];
-        const u: u32 = n_uniq_hot + @as(u32, @intCast(s));
-
-        if (!eng.ckpt.is_g8i8 and n_tok > 4) {
-            try launchImmaTileWaves(eng, ws, d_slab, h_tiles, ws.tile_starts[u], ws.tile_starts[u + 1]);
-        } else {
-            try launchScalarMoePrefillWaves(eng, ws, d_slab, h_offsets, u, u + 1);
-        }
-
-        try ws.ev_comp_done[slot].record(eng.stream);
-        ws.comp_armed[slot] = true;
-
-        if (s + num_stream_slabs < n_stream) {
-            try stageAndCopyColdExpert(eng, ws, moe_slot, s + num_stream_slabs, stats);
-        }
-    }
-}
-
-/// Launches wave-tiled GPU Hot-Expert MXFP4 `w1 -> quant -> w2` bounded to
-/// `max_hot_wave_slots` slots per wave (`IMMA.16832` Tensor Cores for `n_tok > 4`,
-/// bit-exact `dp4a` GEMV for `n_tok <= 4` and `g8i8`).
-fn launchHotMoePrefillWaves(
-    eng: *NemoChonkEngine,
-    ws: *PrefillWorkspace,
-    n_tok: u32,
-    n_uniq_hot: u32,
-) cuda.Error!void {
-    if (n_uniq_hot == 0) return;
-
-    const h_base = ws.host_buf[ws.h_hot_off..];
-    const h_offsets: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_offsets..][0 .. (num_experts + 1) * 4]));
-
-    if (!eng.ckpt.is_g8i8 and n_tok > 4) {
-        const h_tiles: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_tiles..][0 .. ws.max_hot_tiles * 4]));
-        try launchImmaTileWaves(eng, ws, eng.slab_pool, h_tiles, 0, ws.tile_starts[n_uniq_hot]);
-        return;
-    }
-
-    try launchScalarMoePrefillWaves(eng, ws, eng.slab_pool, h_offsets, 0, n_uniq_hot);
 }
 
 fn fillEmbedChunk(
@@ -1191,7 +975,7 @@ pub fn prefillBatched(
                 // PCIe DMA overlaps with the entire GDP/MQA Mixer + Hot GPU MoE!
                 const prefill_n = @min(@as(usize, n_stream), num_stream_slabs);
                 for (0..prefill_n) |s| {
-                    try stageAndCopyColdExpert(eng, ws, sp.moe_slot, s, &stats);
+                    try prefill_moe.stageAndCopyColdExpert(eng, ws, sp.moe_slot, s, &stats);
                 }
                 if (cfg.profile_stages) {
                     const tp1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
@@ -1221,11 +1005,11 @@ pub fn prefillBatched(
                     if (tf1 > tf0) stats.stage_ffn_dense_us += @intCast(@divTrunc(tf1 - tf0, 1000));
                 }
             } else if (sp.ffn == .moe) {
-                // GPU Hot-Cache MXFP4 experts + 4-slab ring streamed heavy cold experts
+                // GPU Hot-Cache experts + 4-slab ring streamed heavy cold experts
                 // (all running concurrently with CPU AVX2 light cold experts!)
                 const th0 = if (cfg.profile_stages) std.Io.Clock.awake.now(eng.io).nanoseconds else 0;
                 if (n_uniq_hot > 0) {
-                    try launchHotMoePrefillWaves(eng, ws, r_u32, n_uniq_hot);
+                    try prefill_moe.launchHotMoePrefillWaves(eng, ws, r_u32, n_uniq_hot);
                 }
                 if (cfg.profile_stages) {
                     try eng.stream.synchronize();
@@ -1234,7 +1018,11 @@ pub fn prefillBatched(
                 }
                 const ts_0 = if (cfg.profile_stages) std.Io.Clock.awake.now(eng.io).nanoseconds else 0;
                 if (n_stream > 0) {
-                    try launchStreamedColdExperts(eng, ws, sp.moe_slot, r_u32, n_uniq_hot, n_stream, &stats);
+                    const direct_budget: u32 = if (eng.cfg.enable_promotion and eng.num_slabs > 0 and free_slabs_at_start > 0)
+                        @max(@as(u32, 1), free_slabs_at_start / @as(u32, num_moe_blocks))
+                    else
+                        0;
+                    try prefill_moe.launchStreamedColdExperts(eng, ws, sp.moe_slot, r_u32, n_uniq_hot, n_stream, direct_budget, &stats);
                 }
                 if (cfg.profile_stages) {
                     try eng.stream.synchronize();
@@ -1361,35 +1149,48 @@ pub fn prefillBatched(
             try eng.stream.synchronize();
         }
 
-        // 5. Layer-balanced W-TinyLFU prefill warm-start promotion:
-        //    - While free slabs remain (`free_slabs_at_start > 0`), bulk-fill empty slabs synchronously.
-        //    - Once full (`free_slabs_at_start == 0`) with `async_promotion` enabled, enqueue the
-        //      top prefill candidates into the zero-stall async queue on the last chunk instead of
-        //      synchronously thrashing PCIe for 1.2–25 s on every turn (`#134`).
-        if (eng.cfg.enable_promotion and eng.num_slabs > 0 and promote_len > 0) {
-            if (free_slabs_at_start > 0 or !eng.cfg.async_promotion) {
-                const limit: usize = if (eng.cfg.max_promote_per_token == 0)
-                    promote_len
-                else
-                    @min(promote_len, @as(usize, eng.cfg.max_promote_per_token) * n_tok);
-                const cands = eng.cache.warm_buf[0..limit];
-                for (ws.promote_queue[0..limit], 0..) |item, i| {
-                    cands[i] = .{ .slot = item.slot, .eid = item.eid, .score = @floatFromInt(item.count) };
-                }
-                stats.promoted += try eng.cache.promoteListPipelined(
-                    &eng.ckpt,
-                    eng.stream,
-                    cands,
-                    free_slabs_at_start > 0,
-                    free_slabs_at_start > 0,
-                );
-                eng.syncSlabTelemetry();
-            } else if (is_last_chunk) {
-                const enq_lim = @min(promote_len, @as(usize, 64));
-                for (ws.promote_queue[0..enq_lim]) |item| {
-                    eng.cache.policy.enqueueCandidate(item.slot, item.eid);
+        // 5. Layer-balanced W-TinyLFU prefill warm-start promotion (`#134`, `#198`):
+        //    - Heavy streamed cold experts during Chunk 0 are already direct-promoted
+        //      in-stream via 936 GB/s `copyDtoDAsync` (zero extra PCIe traffic!).
+        //    - With `async_promotion` enabled (default), NEVER stall Request #1 TTFT on
+        //      a multi-second synchronous `promoteListPipelined`! Instead rank remaining
+        //      cold candidates descending by hit count and enqueue them into the
+        //      zero-stall async queue (`pumpAsync` fills free slabs seamlessly during decode).
+        if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
+            if (promote_len > 0) {
+                if (!eng.cfg.async_promotion) {
+                    const limit: usize = if (eng.cfg.max_promote_per_token == 0)
+                        promote_len
+                    else
+                        @min(promote_len, @as(usize, eng.cfg.max_promote_per_token) * n_tok);
+                    const cands = eng.cache.warm_buf[0..limit];
+                    for (ws.promote_queue[0..limit], 0..) |item, i| {
+                        cands[i] = .{ .slot = item.slot, .eid = item.eid, .score = @floatFromInt(item.count) };
+                    }
+                    stats.promoted += try eng.cache.promoteListPipelined(
+                        &eng.ckpt,
+                        eng.stream,
+                        cands,
+                        free_slabs_at_start > 0,
+                        free_slabs_at_start > 0,
+                    );
+                } else if (is_last_chunk or free_slabs_at_start > 0) {
+                    std.mem.sortUnstable(PromoteItem, ws.promote_queue[0..promote_len], {}, struct {
+                        fn gt(_: void, a: PromoteItem, b: PromoteItem) bool {
+                            return a.count > b.count;
+                        }
+                    }.gt);
+                    const enq_cap: usize = if (free_slabs_at_start > 0) 256 else 64;
+                    var enq_n: usize = 0;
+                    for (ws.promote_queue[0..promote_len]) |item| {
+                        if (enq_n >= enq_cap) break;
+                        if (eng.cache.policy.slab_map[item.slot][item.eid] != cold_sentinel) continue;
+                        eng.cache.policy.enqueueCandidate(item.slot, item.eid);
+                        enq_n += 1;
+                    }
                 }
             }
+            eng.syncSlabTelemetry();
         }
 
         stats.tokens_processed += r_u32;

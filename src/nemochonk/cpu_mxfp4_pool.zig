@@ -670,40 +670,79 @@ pub const CpuMxfp4Pool = struct {
         const n_jobs = self.n_jobs;
         var bar_target: u32 = 0;
 
-        const base = tid * ps.max_toks;
-        const my_out = ps.w_out_acc[base .. base + n_tok];
-        for (my_out) |*row| @memset(row, 0.0);
-
-        var x_rot_buf: [latent_dim]f32 = undefined;
-        var h1_buf: [hidden_dim]f32 = undefined;
-        while (true) {
-            const j = self.prefill_next_job.fetchAdd(1, .monotonic);
-            if (j >= n_jobs) break;
-            const job = self.prefill_jobs[j];
-            const cnt: usize = job.count;
-            const toks = self.prefill_toks[job.offset .. job.offset + cnt];
-            const wts = self.prefill_weights[job.offset .. job.offset + cnt];
-            for (toks, wts) |tok_u16, wt| {
-                const tok: usize = tok_u16;
-                cpu_g8i8.rht256Blocks(&self.prefill_x_ins[tok], &x_rot_buf);
-                cpu_g8i8.evalExpertSingle(job.w1_q, job.w2_q, &x_rot_buf, wt, &h1_buf, &my_out[tok]);
-            }
-        }
-        self.workerBarrier(nw, &bar_target);
-
+        // 1. Parallel `RHT-256` + shifted `u8` quantization ONCE over all `n_tok` input tokens!
         const qt_start = (tid * n_tok) / self.n_workers;
         const qt_end = ((tid + 1) * n_tok) / self.n_workers;
         for (qt_start..qt_end) |t| {
-            const dst = &ps.out_acc[t];
-            @memcpy(dst, &ps.w_out_acc[t]);
-            for (1..self.n_workers) |w| {
-                const src = &ps.w_out_acc[w * ps.max_toks + t];
-                var k: usize = 0;
-                while (k < latent_dim) : (k += 8) {
-                    const a: @Vector(8, f32) = dst[k..][0..8].*;
-                    const b: @Vector(8, f32) = src[k..][0..8].*;
-                    dst[k..][0..8].* = a + b;
+            cpu_g8i8.quantizeRhtRow(&self.prefill_x_ins[t], &ps.x_u8[t], &ps.x_sc[t], null);
+        }
+        self.workerBarrier(nw, &bar_target);
+
+        if (n_jobs >= self.n_workers) {
+            // 2a. Fused per-expert dynamic work-stealing using batched AVX2 INT8 `g8i8` kernels!
+            const base = tid * ps.max_toks;
+            const my_out = ps.w_out_acc[base .. base + n_tok];
+            const my_h1_q = ps.w_h1_q[base .. base + ps.max_toks];
+            const my_h1_sc = ps.w_h1_sc[base .. base + ps.max_toks];
+            for (my_out) |*row| @memset(row, 0.0);
+
+            while (true) {
+                const j = self.prefill_next_job.fetchAdd(1, .monotonic);
+                if (j >= n_jobs) break;
+                const job = self.prefill_jobs[j];
+                const cnt: usize = job.count;
+                const toks = self.prefill_toks[job.offset .. job.offset + cnt];
+                const wts = self.prefill_weights[job.offset .. job.offset + cnt];
+
+                for (0..16) |blk| {
+                    cpu_g8i8.runW1BlkG8i8(job.w1_q, blk, toks, ps.x_u8.ptr, ps.x_sc.ptr, my_h1_q[0..cnt], my_h1_sc[0..cnt]);
                 }
+                cpu_g8i8.runW2RowsG8i8(job.w2_q, 0, latent_dim, toks, wts, my_h1_q[0..cnt], my_h1_sc[0..cnt], my_out);
+            }
+
+            self.workerBarrier(nw, &bar_target);
+
+            // 3a. Parallel reduction of `w_out_acc[0..nw]` into `ps.out_acc[0..n_tok]`
+            for (qt_start..qt_end) |t| {
+                const dst = &ps.out_acc[t];
+                @memcpy(dst, &ps.w_out_acc[t]);
+                for (1..self.n_workers) |w| {
+                    const src = &ps.w_out_acc[w * ps.max_toks + t];
+                    var k: usize = 0;
+                    while (k < latent_dim) : (k += 8) {
+                        const a: @Vector(8, f32) = dst[k..][0..8].*;
+                        const b: @Vector(8, f32) = src[k..][0..8].*;
+                        dst[k..][0..8].* = a + b;
+                    }
+                }
+            }
+        } else {
+            // 2b. Small cold-expert count (`1..n_workers-1`): row-parallelize EACH expert across ALL workers!
+            const r_start = ((tid * latent_dim) / self.n_workers) & ~@as(usize, 3);
+            const r_end = if (tid + 1 == self.n_workers) latent_dim else (((tid + 1) * latent_dim) / self.n_workers) & ~@as(usize, 3);
+            if (r_start < r_end) {
+                for (0..n_tok) |t| @memset(ps.out_acc[t][r_start..r_end], 0.0);
+            }
+            const shared_h1_q = ps.w_h1_q[0..ps.max_toks];
+            const shared_h1_sc = ps.w_h1_sc[0..ps.max_toks];
+
+            for (0..n_jobs) |j| {
+                const job = self.prefill_jobs[j];
+                const cnt: usize = job.count;
+                const toks = self.prefill_toks[job.offset .. job.offset + cnt];
+                const wts = self.prefill_weights[job.offset .. job.offset + cnt];
+
+                const b_start = (tid * 16) / self.n_workers;
+                const b_end = ((tid + 1) * 16) / self.n_workers;
+                for (b_start..b_end) |blk| {
+                    cpu_g8i8.runW1BlkG8i8(job.w1_q, blk, toks, ps.x_u8.ptr, ps.x_sc.ptr, shared_h1_q[0..cnt], shared_h1_sc[0..cnt]);
+                }
+                self.workerBarrier(nw, &bar_target);
+
+                if (r_start < r_end) {
+                    cpu_g8i8.runW2RowsG8i8(job.w2_q, r_start, r_end, toks, wts, shared_h1_q[0..cnt], shared_h1_sc[0..cnt], ps.out_acc[0..n_tok]);
+                }
+                if (j + 1 < n_jobs) self.workerBarrier(nw, &bar_target);
             }
         }
     }

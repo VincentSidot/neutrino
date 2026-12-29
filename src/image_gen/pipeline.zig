@@ -560,14 +560,13 @@ pub const QwenImage21Pipeline = struct {
         else
             0;
         const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
-        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytes(
+        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytesWithAdapters(
             h_lat,
             w_lat,
             @intCast(@max(tok_res.ids.len, if (uncond_tok_opt) |ut| ut.ids.len else 1)),
             pred_refs[0..pred_refs_n],
             !use_cfg,
-            lora_est.weight_bytes,
-            lora_est.max_rank_pad,
+            lora_est,
         ) + vram_plan.stage_margin_bytes;
         try vram_plan.checkPreflight(
             vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
@@ -748,14 +747,13 @@ pub const QwenImage21Pipeline = struct {
         var actual_steps: u32 = steps;
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats_norm = blk: {
-            const est_dit_vram: u64 = self.dit.estimateSessionVramBytes(
+            const est_dit_vram: u64 = self.dit.estimateSessionVramBytesWithAdapters(
                 h_lat,
                 w_lat,
                 @max(cond_n_tokens, uncond_n_tokens),
                 ref_latents.items,
                 !use_cfg,
-                lora_est.weight_bytes,
-                lora_est.max_rank_pad,
+                lora_est,
             ) + vram_plan.stage_margin_bytes;
             try vram_plan.checkPreflight(
                 vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
@@ -1041,6 +1039,7 @@ pub const Ideogram46Pipeline = struct {
                 .prompt_format = .json_bbox,
                 .supports_rgba = false,
                 .supports_denoise = true,
+                .supports_lora = true,
                 .default_steps = self.steps_limits.default,
                 .steps = self.steps_limits,
                 .guidance = self.guidance_limits,
@@ -1104,9 +1103,12 @@ pub const Ideogram46Pipeline = struct {
         const seeds: []const u64 = if (req.seeds.len > 0) req.seeds else &single_seed;
         const batch_k = seeds.len;
 
-        // Pre-flight check BEFORE any GPU work (`#178`, `#182`, `#183`): tokenize prompt + exact predicted refs.
+        // Pre-flight check BEFORE any GPU work (`#178`, `#182`, `#183`, `#186`): tokenize prompt + LoRAs/LoKrs + exact predicted refs.
         const ids = try tokenizeIdeogram4Prompt(gpa, &self.tok, req.prompt);
         defer gpa.free(ids);
+        var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
+        const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
+        const lora_est = try lora_mod.estimateVramManyFor(gpa, io, .ideogram46, lora_specs);
         const te_hit_preflight = self.te_cache.lookup(ids);
         var pred_refs: [16]ideogram_mod.RefLatent = undefined;
         var pred_refs_n: usize = 0;
@@ -1134,12 +1136,7 @@ pub const Ideogram46Pipeline = struct {
         else
             0;
         const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
-        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytes(
-            h_lat,
-            w_lat,
-            @intCast(@max(ids.len, 1)),
-            pred_refs[0..pred_refs_n],
-        ) + vram_plan.stage_margin_bytes;
+        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytesWithAdapters(h_lat, w_lat, @intCast(@max(ids.len, 1)), pred_refs[0..pred_refs_n], lora_est) + vram_plan.stage_margin_bytes;
         try vram_plan.checkPreflight(
             vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
             .{
@@ -1300,7 +1297,7 @@ pub const Ideogram46Pipeline = struct {
         var actual_steps: u32 = steps;
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats = blk: {
-            const est_vram: u64 = self.dit.estimateSessionVramBytes(h_lat, w_lat, cond_n_tokens, ref_latents.items) + vram_plan.stage_margin_bytes;
+            const est_vram: u64 = self.dit.estimateSessionVramBytesWithAdapters(h_lat, w_lat, cond_n_tokens, ref_latents.items, lora_est) + vram_plan.stage_margin_bytes;
             try vram_plan.checkPreflight(
                 vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
                 .{ .dit_bytes = est_vram, .decode_bytes = est_dec_vram },
@@ -1341,6 +1338,7 @@ pub const Ideogram46Pipeline = struct {
                         .cancel_flag = req.cancel_flag,
                         .region = if (req.region != null) crop_plan.local_lbox else null,
                         .out_active_steps = &actual_steps,
+                        .loras = lora_specs,
                     },
                     null,
                 ) catch |err| {

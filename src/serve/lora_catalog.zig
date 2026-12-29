@@ -68,6 +68,8 @@ pub const Entry = struct {
     size_mib: u64 = 0,
     vram_mib: u64 = 0,
     compatible_qwen21: bool = false,
+    compatible_ideogram46: bool = false,
+    is_lokr: bool = false,
     has_thumbnail: bool = false,
     mismatch_reason: []u8,
 
@@ -91,6 +93,13 @@ pub const Entry = struct {
         gpa.free(self.mismatch_reason);
         self.* = undefined;
     }
+
+    /// Returns `true` when this adapter matches the given backend `family` string (`#186`).
+    pub fn isCompatibleWithFamily(self: *const Entry, family: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(family, "Qwen-Image-2.1")) return self.compatible_qwen21;
+        if (std.ascii.eqlIgnoreCase(family, "Ideogram-4.6")) return self.compatible_ideogram46;
+        return false;
+    }
 };
 
 /// Thread-safe `(mtime, size)`-validated LoRA metadata cache (`#176`).
@@ -110,6 +119,20 @@ pub const LoraCatalog = struct {
         self.* = .{};
     }
 
+    /// Snapshot returned by `inspectByPath` (`#176`, `#186`).
+    pub const InspectResult = struct {
+        compatible_qwen21: bool,
+        compatible_ideogram46: bool,
+        reason_len: usize,
+
+        /// Returns `true` when the inspected adapter matches `family` (`"Qwen-Image-2.1"` or `"Ideogram-4.6"`).
+        pub fn isCompatible(self: InspectResult, family: []const u8) bool {
+            if (std.ascii.eqlIgnoreCase(family, "Qwen-Image-2.1")) return self.compatible_qwen21;
+            if (std.ascii.eqlIgnoreCase(family, "Ideogram-4.6")) return self.compatible_ideogram46;
+            return false;
+        }
+    };
+
     /// Ensures the cache entry for `(id, abs_path)` is up to date and returns a snapshot of its
     /// compatibility + mismatch reason (`0` tensor reads when warm).
     pub fn inspectByPath(
@@ -119,13 +142,17 @@ pub const LoraCatalog = struct {
         id: []const u8,
         abs_path: []const u8,
         reason_buf: *[160]u8,
-    ) Allocator.Error!struct { compatible_qwen21: bool, reason_len: usize } {
+    ) Allocator.Error!InspectResult {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const entry = try self.getOrRefreshLocked(gpa, io, id, abs_path);
         const n = @min(entry.mismatch_reason.len, reason_buf.len);
         @memcpy(reason_buf[0..n], entry.mismatch_reason[0..n]);
-        return .{ .compatible_qwen21 = entry.compatible_qwen21, .reason_len = n };
+        return .{
+            .compatible_qwen21 = entry.compatible_qwen21,
+            .compatible_ideogram46 = entry.compatible_ideogram46,
+            .reason_len = n,
+        };
     }
 
     /// Formats `GET /v1/images/loras[?model=<id>]` JSON directly from the warm cache (`#176`).
@@ -172,7 +199,7 @@ pub const LoraCatalog = struct {
             var compat_models: [8][]const u8 = undefined;
             var n_compat: usize = 0;
             for (backends) |b| {
-                if (b.meta.supports_lora and entry.compatible_qwen21 and n_compat < compat_models.len) {
+                if (b.meta.supports_lora and entry.isCompatibleWithFamily(b.meta.family) and n_compat < compat_models.len) {
                     compat_models[n_compat] = b.model_name;
                     n_compat += 1;
                 }
@@ -533,7 +560,9 @@ fn parseLoraEntry(
         .rank = summary.rank,
         .size_mib = size_mib,
         .vram_mib = vram_mib,
-        .compatible_qwen21 = summary.compatible,
+        .compatible_qwen21 = summary.compatible_qwen21,
+        .compatible_ideogram46 = summary.compatible_ideogram46,
+        .is_lokr = summary.is_lokr,
         .has_thumbnail = has_thumb,
         .mismatch_reason = reason_copy,
         .file_size = st.size,
@@ -1283,4 +1312,69 @@ test "LoraCatalog suggests extraction from metadata, note, name, and false-posit
         }
     }
     try std.testing.expect(checked_d);
+}
+
+test "LoraCatalog separates Qwen-Image-2.1 and Ideogram 4.6 LoRA/LoKr families (#186)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    // 1. Qwen-Image-2.1 LoRA.
+    const qa_b: u64 = 16 * 4096 * 2;
+    const qb_b: u64 = 4096 * 16 * 2;
+    const hdr_q = try gpa.print(
+        "{{\"diffusion_model.transformer_blocks.0.attn.to_q.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[16,4096],\"data_offsets\":[0,{d}]}}," ++
+            "\"diffusion_model.transformer_blocks.0.attn.to_q.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[4096,16],\"data_offsets\":[{d},{d}]}}}}",
+        .{ qa_b, qa_b, qa_b + qb_b },
+    );
+    defer gpa.free(hdr_q);
+    const p_q = try std.Io.Dir.path.join(gpa, &.{ dir_path, "qwen_style.safetensors" });
+    defer gpa.free(p_q);
+    try writeSyntheticSafetensors(io, p_q, hdr_q, qa_b + qb_b);
+
+    // 2. Ideogram 4.6 full-matrix LoKr.
+    const w1_b: u64 = 4 * 4 * 2;
+    const w2_b: u64 = 3456 * 1152 * 2;
+    const hdr_i = try gpa.print(
+        "{{\"diffusion_model.layers.0.attention.qkv.lokr_w1\":{{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,{d}]}}," ++
+            "\"diffusion_model.layers.0.attention.qkv.lokr_w2\":{{\"dtype\":\"BF16\",\"shape\":[3456,1152],\"data_offsets\":[{d},{d}]}}}}",
+        .{ w1_b, w1_b, w1_b + w2_b },
+    );
+    defer gpa.free(hdr_i);
+    const p_i = try std.Io.Dir.path.join(gpa, &.{ dir_path, "ideo_realism_lokr.safetensors" });
+    defer gpa.free(p_i);
+    try writeSyntheticSafetensors(io, p_i, hdr_i, w1_b + w2_b);
+
+    var dummy: u8 = 0;
+    const dummy_fn = struct {
+        fn f(_: *anyopaque, _: Allocator, _: std.Io, _: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+            return error.InvalidPrompt;
+        }
+    }.f;
+    const backends = [_]image_gen.ImageGenBackend{
+        .{ .ctx = &dummy, .model_name = "qwen-image-2.1-turbo", .meta = .{ .family = "Qwen-Image-2.1", .supports_lora = true }, .generateFn = dummy_fn },
+        .{ .ctx = &dummy, .model_name = "ideogram-4.6", .meta = .{ .family = "Ideogram-4.6", .supports_lora = true }, .generateFn = dummy_fn },
+    };
+
+    var cat: LoraCatalog = .{};
+    defer cat.deinit(gpa);
+
+    const list_ideo = try cat.renderListJson(gpa, io, dir_path, &backends, "ideogram-4.6");
+    defer gpa.free(list_ideo);
+    try std.testing.expect(std.mem.find(u8, list_ideo, "\"id\":\"ideo_realism_lokr\"") != null);
+    try std.testing.expect(std.mem.find(u8, list_ideo, "\"id\":\"qwen_style\"") == null);
+
+    const list_qwen = try cat.renderListJson(gpa, io, dir_path, &backends, "qwen-image-2.1-turbo");
+    defer gpa.free(list_qwen);
+    try std.testing.expect(std.mem.find(u8, list_qwen, "\"id\":\"qwen_style\"") != null);
+    try std.testing.expect(std.mem.find(u8, list_qwen, "\"id\":\"ideo_realism_lokr\"") == null);
+
+    var rbuf: [160]u8 = undefined;
+    const chk_i = try cat.inspectByPath(gpa, io, "ideo_realism_lokr", p_i, &rbuf);
+    try std.testing.expect(chk_i.isCompatible("Ideogram-4.6"));
+    try std.testing.expect(!chk_i.isCompatible("Qwen-Image-2.1"));
 }

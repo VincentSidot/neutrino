@@ -1,7 +1,7 @@
 ---
 id: 186
 title: Runtime DiT LoRA and LoKr support for Ideogram 4.6 and Qwen-Image-2.1
-status: OPEN
+status: CLOSED
 priority: medium
 area: image_gen
 target: ideogram46,qwen_image21
@@ -51,6 +51,8 @@ Text Encoder LoRAs (e.g. `qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safeten
 ## Log
 
 - 2026-12-29 created (OPEN)
+- 2026-12-29 note: Implemented #186 end-to-end: (1) Added 0-spill GPU kernels ditDequantInvConvrot256 (STL=0, LDL=0, STG.E.128=2) and ditLokrContractAdd (STL=0, LDL=0, epilogue 0 ungated + epilogue 1 prefix/target gated) in src/image_gen/kernels.zig + launch helpers in src/image_gen/root.zig; (2) Created shared multi-architecture LoRA + LyCORIS LoKr (full-matrix lokr_w1/w2 and factorized lokr_w1_a/b, lokr_w2_a/b) parser/packer in src/image_gen/lora_lokr.zig + generalized src/image_gen/lora.zig for both Qwen-Image-2.1 (32L) and Ideogram 4.6 (34L); (3) Wired runtime LoRA + LoKr into Ideogram46Dit (all 6 projs: adaln_mod, qkv, o, w1, w3, w2), QwenImage21Dit (all 6 projs with gated epilogue=1 on to_out/mlp_out), Ideogram46Pipeline (.supports_lora=true + full VRAM preflight/VramArbiter accounting), LoraCatalog (per-family Qwen-Image-2.1 / Ideogram-4.6 filtering), and image_http.zig. GPU verified on RTX 3090 (1935 MHz, 70 C): ditDequantInvConvrot256 roundtrip cos=0.999974; launchDitLokrDelta gated epilogue=1 full cos=1.000000, factorized cos=1.000000; Ideogram 4.6 + Realism_Engine_Ideogram_4_6_V1.safetensors (1.12 GiB full-matrix LoKr, 204 projs) strength=0.0 bit-exact, 1-step parity vs ComfyUI golden cos=0.999282 (vs base 0.982723), 1024x1024 12-step E2E DiT+LoKr=20347.4 ms with 0.00 MiB VRAM leak.
+- 2026-12-29 OPEN -> CLOSED
 
 ## Attachments
 

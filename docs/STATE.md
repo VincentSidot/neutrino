@@ -50,7 +50,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit` / `.image_models`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`, `#187`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit` / `.image_models`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`, `#186`, `#187`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (official 8-step
      Turbo & 40-step Base schedules, native 2K sizes up to `2752×1536` /
@@ -95,7 +95,15 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `(mtime,size)` metadata cache, sidecar-or-stem `title`, optional
      `trained_as` training name, full `file` path on disk, optional `suggests`
      `{steps, guidance, from}` from `metadata`/`note`/`name` without auto-apply,
-     & pre-GPU validation error codes), **two-pass CFG (`guidance` +
+     per-family compatibility filtering across `Qwen-Image-2.1` & `Ideogram-4.6`,
+     & pre-GPU validation error codes), **runtime ephemeral DiT LoRA + LyCORIS
+     LoKr (full-matrix & factorized) on BOTH Qwen-Image-2.1 and Ideogram 4.6**
+     (`ditDequantInvConvrot256` + `ditLokrContractAdd`, **0 SASS spills**,
+     factorized `T = x @ w2^T` + `w1` contraction without materializing dense
+     Kronecker weights; RTX 3090 `1935 MHz` `Realism_Engine_Ideogram_4_6_V1`
+     `1.12 GiB` LoKr 1-step parity **`cos 0.999282`** vs ComfyUI golden,
+     `strength=0.0` bit-exact, `1024×1024` 12-step `20.35 s` cold, **`0.00 MiB`**
+     VRAM leak), **two-pass CFG (`guidance` +
      `negative_prompt`) on Qwen-Image-2.1 Base** (bit-exact at `guidance=1.0`,
      2-pass `v_uncond + g*(v_cond - v_uncond)` with 2-slot `te_cache` and
      mid-2nd-pass cancel; RTX 3090 `1935 MHz` `512×512` 8-step `1,884 ms` g=1.0

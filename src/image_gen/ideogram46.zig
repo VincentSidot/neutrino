@@ -15,6 +15,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const lora_mod = @import("lora.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
 const flow = @import("qwen_image21.zig");
@@ -104,7 +105,7 @@ pub const Error = error{
     VramLimitExceeded,
     Cancelled,
     OutOfMemory,
-} || cuda.Error || weights.safetensors.Error;
+} || cuda.Error || weights.safetensors.Error || lora_mod.Error;
 
 /// Reference image latent passed to `Ideogram46Dit` for editing (already `process_in`-normalized!).
 pub const RefLatent = struct {
@@ -135,6 +136,8 @@ pub const SampleOptions = struct {
     region: ?region_mod.LatentBox = null,
     /// Optional out-param receiving the actual number of Euler steps executed (`#187`).
     out_active_steps: ?*u32 = null,
+    /// Optional runtime DiT LoRA / LoKr adapters (`0..4`, `#186`).
+    loras: []const lora_mod.Spec = &.{},
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -360,6 +363,25 @@ pub const Ideogram46Dit = struct {
         return out;
     }
 
+    /// Ephemerally run one denoising forward pass with optional LoRA / LoKr adapters (`#186`).
+    pub fn forwardStepOnceWithLoras(
+        self: *const Ideogram46Dit,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        x_nchw: []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        sigma: f32,
+        llm_features: []const f32,
+        n_tokens: u32,
+        refs: []const RefLatent,
+        loras: []const lora_mod.Spec,
+        stream: ?cuda.Stream,
+    ) Error![]f32 {
+        return try runSingleStep(self, gpa, io, fns, x_nchw, h_lat, w_lat, sigma, llm_features, n_tokens, refs, loras, stream);
+    }
+
     /// Ephemerally run one denoising forward pass (for 1-step parity validation).
     pub fn forwardStepOnce(
         self: *const Ideogram46Dit,
@@ -375,7 +397,7 @@ pub const Ideogram46Dit = struct {
         refs: []const RefLatent,
         stream: ?cuda.Stream,
     ) Error![]f32 {
-        return try runSingleStep(self, gpa, io, fns, x_nchw, h_lat, w_lat, sigma, llm_features, n_tokens, refs, stream);
+        return try runSingleStep(self, gpa, io, fns, x_nchw, h_lat, w_lat, sigma, llm_features, n_tokens, refs, &.{}, stream);
     }
 
     /// Ephemerally run full `Ideogram4Scheduler` Euler sampling (`0 MiB` VRAM on return).
@@ -438,7 +460,7 @@ pub const Ideogram46Dit = struct {
         const active_steps: u32 = @intCast(sigmas.len - 1);
         if (opts.out_active_steps) |out_s| out_s.* = active_steps;
 
-        var sess = try self.loadSession(io, fns);
+        var sess = try self.loadSessionWithLoras(gpa, io, fns, opts.loras);
         defer sess.deinit();
 
         // Prepare reusable per-batch buffers on GPU (ref tokens, MRoPE table, scratch arena) ONCE.
@@ -550,6 +572,18 @@ pub const Ideogram46Dit = struct {
         l_text: u32,
         refs: []const RefLatent,
     ) u64 {
+        return self.estimateSessionVramBytesWithAdapters(h_lat, w_lat, l_text, refs, .{});
+    }
+
+    /// Estimate total ephemeral VRAM including LoRA / LoKr weights and scratch (`#186`).
+    pub fn estimateSessionVramBytesWithAdapters(
+        self: *const Ideogram46Dit,
+        h_lat: u32,
+        w_lat: u32,
+        l_text: u32,
+        refs: []const RefLatent,
+        adapter_est: lora_mod.VramEstimate,
+    ) u64 {
         var l_ref: u32 = 0;
         for (refs) |r| {
             const rh: u32 = (r.h_lat + 1) / 2;
@@ -568,8 +602,10 @@ pub const Ideogram46Dit = struct {
         scratch = alignUp(scratch + @as(u64, l_total) * intermediate_size, 256);
         scratch = alignUp(scratch + @as(u64, l_total) * 257 * @sizeOf(f32), 256);
         scratch = alignUp(scratch + @as(u64, l_img) * 2 * in_channels * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + adapter_est.hScratchBytes(l_total), 256);
+        scratch = alignUp(scratch + adapter_est.tScratchBytes(l_total), 256);
         scratch = alignUp(scratch + 16 * 1024 * 1024, 256);
-        return alignUp(self.layout.total_bytes, 256) + scratch + attn_sc.total_bytes;
+        return alignUp(self.layout.total_bytes, 256) + alignUp(adapter_est.weight_bytes, 256) + scratch + attn_sc.total_bytes;
     }
 
     /// Stream the 34-layer `int8_convrot` backbone (`~8.44 GiB`) into ephemeral VRAM.
@@ -588,6 +624,25 @@ pub const Ideogram46Dit = struct {
             .w_dev = w_dev,
         };
     }
+
+    /// Stream the 34-layer backbone plus up to `lora.max_loras` canonically sorted LoRA / LoKr adapters (`#186`).
+    pub fn loadSessionWithLoras(
+        self: *const Ideogram46Dit,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        lora_specs: []const lora_mod.Spec,
+    ) Error!Session {
+        var sess = try self.loadSession(io, fns);
+        errdefer sess.deinit();
+        var sorted_buf: [lora_mod.max_loras]lora_mod.Spec = undefined;
+        const active = try lora_mod.canonicalizeSpecs(lora_specs, &sorted_buf);
+        for (active) |spec| {
+            sess.loras[sess.loras_len] = try lora_mod.DeviceLora.loadFor(gpa, io, .ideogram46, spec.path, spec.strength, self.vram_ceiling_bytes);
+            sess.loras_len += 1;
+        }
+        return sess;
+    }
 };
 
 /// Active ephemeral GPU weight session for `Ideogram46Dit` (`defer sess.deinit()` frees 100% of VRAM).
@@ -595,11 +650,45 @@ pub const Session = struct {
     fns: *const KernelFns,
     layout: BackboneLayout,
     w_dev: DevicePtr,
+    loras: [lora_mod.max_loras]lora_mod.DeviceLora = undefined,
+    loras_len: usize = 0,
 
-    /// Free all backbone GPU VRAM.
+    /// Free all backbone and ephemeral adapter GPU VRAM.
     pub fn deinit(self: *Session) void {
+        for (self.loras[0..self.loras_len]) |*l| l.deinit();
         cuda.memory.free(self.w_dev) catch |err| log.warn("ideogram46 session free failed: {t}", .{err});
         self.* = undefined;
+    }
+
+    fn adapterEst(self: *const Session) lora_mod.VramEstimate {
+        return lora_mod.estimateLoadedScratch(self.loras[0..self.loras_len]);
+    }
+
+    fn hasLokrOn(self: *const Session, layer_idx: usize, proj: lora_mod.IdeogramProj) bool {
+        for (self.loras[0..self.loras_len]) |*dl| {
+            if (dl.hasLokrOn(layer_idx, @backingInt(proj))) return true;
+        }
+        return false;
+    }
+
+    fn applyAdapter(
+        self: *const Session,
+        layer_idx: usize,
+        proj: lora_mod.IdeogramProj,
+        xq: DevicePtr,
+        xs: DevicePtr,
+        x_f32: DevicePtr,
+        h_scratch: DevicePtr,
+        t_scratch: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        for (self.loras[0..self.loras_len]) |*dl| {
+            try dl.applyProj(self.fns, layer_idx, @backingInt(proj), xq, xs, x_f32, h_scratch, t_scratch, 0, 0, out, n_rows, m_cols, k_dim, 0, 0, stream);
+        }
     }
 };
 
@@ -634,6 +723,8 @@ const RunState = struct {
     off_fin_scale: u64, // [emb_dim] f32
     off_biases: u64, // packed small f32 bias vectors
     off_attn_sc: u64,
+    off_lora_h: u64, // LoRA / factorized LoKr intermediate H (0 bytes when unused)
+    off_lokr_t: u64, // LoKr intermediate T (0 bytes when unused)
 
     // Offsets within `off_biases`:
     b_img_off: u64,
@@ -763,6 +854,11 @@ const RunState = struct {
 
         const off_attn_sc = cur;
         cur = alignUp(cur + attn_sc.total_bytes, 256);
+        const adapter_est = sess.adapterEst();
+        const off_lora_h = cur;
+        cur = alignUp(cur + adapter_est.hScratchBytes(l_total), 256);
+        const off_lokr_t = cur;
+        cur = alignUp(cur + adapter_est.tScratchBytes(l_total), 256);
 
         // Optional temp ref_in buffer (aliased with `off_ff1` which is huge!)
         try cuda.transfer.checkVramCeiling(dit.vram_ceiling_bytes, cur);
@@ -819,6 +915,8 @@ const RunState = struct {
             .off_fin_scale = off_fin_scale,
             .off_biases = off_biases,
             .off_attn_sc = off_attn_sc,
+            .off_lora_h = off_lora_h,
+            .off_lokr_t = off_lokr_t,
             .b_img_off = b_img_off,
             .b_ref_off = b_ref_off,
             .b_t_in_off = b_t_in_off,
@@ -925,6 +1023,9 @@ const RunState = struct {
                 0,
                 stream,
             );
+            if (sess.loras_len > 0) {
+                try sess.applyAdapter(li, .adaln_mod, a + self.off_xq, a + self.off_xs, a + self.off_adaln_in, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_mod4, 1, 4 * emb_dim, adaln_dim, stream);
+            }
             try cuda.launch(fns.dit_adaln_split4, .{
                 .grid = .{ .x = (emb_dim + 255) / 256 },
                 .block = .{ .x = 256 },
@@ -944,6 +1045,12 @@ const RunState = struct {
             }, .{ h_dev, w_dev + ly.attn_norm1, scale_msa, a + self.off_xq, a + self.off_xs, emb_dim, block_norm_eps });
 
             try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.qkv, 0, a + self.off_qkv, l_total, 3 * emb_dim, emb_dim, 0, stream);
+            if (sess.loras_len > 0) {
+                if (sess.hasLokrOn(li, .qkv)) {
+                    try fns.launchDequantInvConvrot256(a + self.off_xq, a + self.off_xs, a + self.off_q, l_total, emb_dim, stream);
+                }
+                try sess.applyAdapter(li, .qkv, a + self.off_xq, a + self.off_xs, a + self.off_q, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_qkv, l_total, 3 * emb_dim, emb_dim, stream);
+            }
 
             // 3c. Fused Q/K RMSNorm(256, 1e-5) + 3D MRoPE + direct INT8 Q quant (`#107`, zero Q/V HBM copy!)
             try cuda.launch(fns.dit_qkv_rms_rope_256, .{
@@ -998,6 +1105,9 @@ const RunState = struct {
                 0,
                 stream,
             );
+            if (sess.loras_len > 0) {
+                try sess.applyAdapter(li, .o, a + self.off_xq, a + self.off_xs, a + self.off_ao, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_q, l_total, emb_dim, emb_dim, stream);
+            }
             try cuda.launch(fns.dit_rms_gate_res_add, .{
                 .grid = .{ .x = l_total },
                 .block = .{ .x = 256 },
@@ -1013,6 +1123,13 @@ const RunState = struct {
 
             try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w1, 0, a + self.off_ff1, l_total, intermediate_size, emb_dim, 0, stream);
             try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w3, 0, a + self.off_ff3, l_total, intermediate_size, emb_dim, 0, stream);
+            if (sess.loras_len > 0) {
+                if (sess.hasLokrOn(li, .w1) or sess.hasLokrOn(li, .w3)) {
+                    try fns.launchDequantInvConvrot256(a + self.off_xq, a + self.off_xs, a + self.off_q, l_total, emb_dim, stream);
+                }
+                try sess.applyAdapter(li, .w1, a + self.off_xq, a + self.off_xs, a + self.off_q, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_ff1, l_total, intermediate_size, emb_dim, stream);
+                try sess.applyAdapter(li, .w3, a + self.off_xq, a + self.off_xs, a + self.off_q, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_ff3, l_total, intermediate_size, emb_dim, stream);
+            }
 
             try cuda.launch(fns.llm_swiglu_sep_convrot, .{
                 .grid = .{ .x = l_total },
@@ -1021,6 +1138,12 @@ const RunState = struct {
             }, .{ a + self.off_ff1, a + self.off_ff3, a + self.off_xq, a + self.off_xs, intermediate_size });
 
             try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w2, 0, a + self.off_q, l_total, emb_dim, intermediate_size, 0, stream);
+            if (sess.loras_len > 0) {
+                if (sess.hasLokrOn(li, .w2)) {
+                    try fns.launchDequantInvConvrot256(a + self.off_xq, a + self.off_xs, a + self.off_ff1, l_total, intermediate_size, stream);
+                }
+                try sess.applyAdapter(li, .w2, a + self.off_xq, a + self.off_xs, a + self.off_ff1, a + self.off_lora_h, a + self.off_lokr_t, a + self.off_q, l_total, emb_dim, intermediate_size, stream);
+            }
 
             // 3g. Gated post-norm residual (`h += gate_mlp * ffn_norm2(ff_out)`)
             try cuda.launch(fns.dit_rms_gate_res_add, .{
@@ -1076,13 +1199,14 @@ pub fn runSingleStep(
     llm_features: []const f32,
     n_tokens: u32,
     refs: []const RefLatent,
+    loras: []const lora_mod.Spec,
     stream: ?cuda.Stream,
 ) Error![]f32 {
     const text_emb = try dit.projectTextCond(gpa, io, fns, llm_features, n_tokens, refs.len > 0, stream);
     defer gpa.free(text_emb);
     const l_text: u32 = @intCast(text_emb.len / emb_dim);
 
-    var sess = try dit.loadSession(io, fns);
+    var sess = try dit.loadSessionWithLoras(gpa, io, fns, loras);
     defer sess.deinit();
 
     var run = try RunState.init(gpa, dit, &sess, h_lat, w_lat, text_emb, l_text, refs, stream);

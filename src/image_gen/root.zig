@@ -28,8 +28,10 @@ pub const Flux2Vae = flux2_vae.Flux2Vae;
 pub const qwen_image21 = @import("qwen_image21.zig");
 /// See `qwen_image21.QwenImage21Dit`.
 pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
-/// Ephemeral ConvRot-space BF16 DiT LoRA loader for `Qwen-Image-2.1` (`0 MiB` at rest).
+/// Ephemeral ConvRot-space BF16 DiT LoRA & LoKr loader (`Qwen-Image-2.1` & `Ideogram 4.6`, `0 MiB` at rest, `#186`).
 pub const lora = @import("lora.zig");
+/// Shared multi-architecture LoRA + LoKr key parser and Kronecker packer (`#186`).
+pub const lora_lokr = @import("lora_lokr.zig");
 /// Ephemeral `Ideogram 4.6` 34L Single-Stream DiT (`0 MiB` at rest, T2I + multi-ref Edit).
 pub const ideogram46 = @import("ideogram46.zig");
 /// See `ideogram46.Ideogram46Dit`.
@@ -192,6 +194,8 @@ pub const KernelFns = struct {
     dit_bf16_gemm: cuda.Function,
     dit_lora_down: cuda.Function,
     dit_lora_up_add: cuda.Function,
+    dit_dequant_inv_convrot: cuda.Function,
+    dit_lokr_contract_add: cuda.Function,
     dit_zc_rms_norm: cuda.Function,
     dit_last_ln: cuda.Function,
     dit_cast_bf16: cuda.Function,
@@ -239,6 +243,8 @@ pub const KernelFns = struct {
             .dit_bf16_gemm = try module.function("ditBf16Gemm"),
             .dit_lora_down = try module.function("ditLoraDownI8Bf16"),
             .dit_lora_up_add = try module.function("ditLoraUpAddBf16"),
+            .dit_dequant_inv_convrot = try module.function("ditDequantInvConvrot256"),
+            .dit_lokr_contract_add = try module.function("ditLokrContractAdd"),
             .dit_zc_rms_norm = try module.function("ditZeroCenteredRmsNorm"),
             .dit_last_ln = try module.function("ditLastLayerNorm"),
             .dit_cast_bf16 = try module.function("ditCastBf16"),
@@ -443,6 +449,66 @@ pub const KernelFns = struct {
             .block = .{ .x = 128 },
             .stream = stream,
         }, .{ h_scratch, b_bf16, gate_prefix, gate_target, out, n_rows, m_cols, rank_pad, prefix_len, epilogue, scale });
+    }
+
+    /// Launch `ditDequantInvConvrot256`: `(x_q, x_scale)` -> unrotated `f32` (`#186`, LoKr active path only).
+    pub fn launchDequantInvConvrot256(
+        self: *const KernelFns,
+        xq: DevicePtr,
+        xs: DevicePtr,
+        out_f32: DevicePtr,
+        n_rows: u32,
+        k_dim: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.dit_dequant_inv_convrot, .{
+            .grid = .{ .x = n_rows },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ xq, xs, out_f32, k_dim });
+    }
+
+    /// Launch factorized Kronecker LoKr delta accumulation (`#186`):
+    /// - Full `w2`: `T[n_rows*q1, p2] = x[n_rows*q1, q2] @ w2^T`, then `out += scale * [gate *] (w1 @ T)`.
+    /// - Factorized `w2 = w2_a @ w2_b`: `H = x @ w2_b^T`, `T = H @ w2_a^T`, then `out += scale * [gate *] (w1 @ T)`.
+    pub fn launchDitLokrDelta(
+        self: *const KernelFns,
+        x_f32: DevicePtr,
+        w1_f32: DevicePtr,
+        w2_or_b_bf16: DevicePtr,
+        w2_a_bf16: DevicePtr,
+        h_scratch: DevicePtr,
+        t_scratch: DevicePtr,
+        gate_prefix: DevicePtr,
+        gate_target: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        p1: u32,
+        q1: u32,
+        p2: u32,
+        q2: u32,
+        r2_pad: u32,
+        prefix_len: u32,
+        epilogue: u32,
+        scale: f32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const t_rows: u32 = n_rows * q1;
+        if (r2_pad > 0) {
+            // Factorized LoKr: H[n*q1, r2_pad] = x[n*q1, q2] @ w2_b[r2_pad, q2]^T
+            try self.launchBf16Gemm(x_f32, w2_or_b_bf16, h_scratch, t_rows, r2_pad, q2, 0, stream);
+            // T[n*q1, p2] = H[n*q1, r2_pad] @ w2_a[p2, r2_pad]^T
+            try self.launchBf16Gemm(h_scratch, w2_a_bf16, t_scratch, t_rows, p2, r2_pad, 0, stream);
+        } else {
+            // Full-matrix LoKr: T[n*q1, p2] = x[n*q1, q2] @ w2[p2, q2]^T
+            try self.launchBf16Gemm(x_f32, w2_or_b_bf16, t_scratch, t_rows, p2, q2, 0, stream);
+        }
+        const m_cols: u32 = p1 * p2;
+        try cuda.launch(self.dit_lokr_contract_add, .{
+            .grid = .{ .x = (m_cols + 255) / 256, .y = n_rows },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ t_scratch, w1_f32, gate_prefix, gate_target, out, n_rows, p1, q1, p2, prefix_len, epilogue, scale });
     }
 
     /// Launch broadcast row-bias addition (`ditAddBiasF32`: `x[r, c] += bias[c]`).
@@ -928,6 +994,7 @@ test {
     _ = vae;
     _ = vae_tile;
     _ = lora;
+    _ = lora_lokr;
     _ = qwen_image21;
     _ = pipeline;
     _ = @import("pipeline_helpers.zig");

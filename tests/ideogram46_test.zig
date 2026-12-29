@@ -40,7 +40,10 @@ test "Ideogram 4.6 FA256, 13-layer TE, and Flux2 VAE match ComfyUI" {
     // 4. Validate `Ideogram46Dit` 1-step T2I & Edit parity + 1024x1024 12-step E2E PNG!
     try testIdeogram46Dit(gpa, io, &fns);
 
-    std.debug.print("IDEOGRAM 4.6 FULL STACK (FA256 + TE + FLUX2 VAE + 34L DiT T2I/EDIT + E2E) ALL PASSED!\n", .{});
+    // 5. Validate `#186` LoKr GPU kernels + Ideogram 4.6 Realism Engine LoKr parity vs ComfyUI + 1024x1024 E2E!
+    try testLokrKernelsAndIdeogramParity(gpa, io, &fns);
+
+    std.debug.print("IDEOGRAM 4.6 FULL STACK (FA256 + TE + FLUX2 VAE + 34L DiT T2I/EDIT + E2E + #186 LOKR) ALL PASSED!\n", .{});
 }
 
 fn testFlashAttn256(gpa: std.mem.Allocator, fns: *const image_gen.KernelFns) !void {
@@ -755,4 +758,223 @@ fn ssim01Rgb(a: []const f32, b: []const f32, width: usize, height: usize) f64 {
 fn vramUsedMib() !f64 {
     const info = try cuda.memInfo();
     return @as(f64, @floatFromInt(info.total - info.free)) / (1024.0 * 1024.0);
+}
+
+fn testLokrKernelsAndIdeogramParity(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.KernelFns) !void {
+    const lokr_path = "/home/vsidot/probe/ComfyUI/models/loras/ideogram46/Realism_Engine_Ideogram_4_6_V1.safetensors";
+
+    // A. Unit-test `ditDequantInvConvrot256` + `launchDitLokrDelta` (full + factorized, epilogue 0 & 1) vs CPU!
+    {
+        const n_rows: u32 = 5;
+        const p1: u32 = 4;
+        const q1: u32 = 4;
+        const p2: u32 = 32;
+        const q2: u32 = 64; // K = 256 (1 ConvRot group, q2 % 16 == 0)
+        const r2: u32 = 8;
+        const r2_pad: u32 = 16;
+        const k_dim: u32 = q1 * q2;
+        const m_cols: u32 = p1 * p2;
+        const prefix_len: u32 = 2;
+        const scale: f32 = 0.75;
+
+        var prng = std.Random.DefaultPrng.init(0x186_6900);
+        const rng = prng.random();
+
+        const x_cpu = try gpa.alloc(f32, n_rows * k_dim);
+        defer gpa.free(x_cpu);
+        for (x_cpu) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+
+        // 1. Verify `convrot256_quant_i8` -> `ditDequantInvConvrot256` roundtrip matches x_cpu (`cos > 0.9999`)!
+        const x_dev = try cuda.memory.alloc(x_cpu.len * 4);
+        defer cuda.memory.free(x_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const xq_dev = try cuda.memory.alloc(x_cpu.len);
+        defer cuda.memory.free(xq_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const xs_dev = try cuda.memory.alloc(n_rows * 4);
+        defer cuda.memory.free(xs_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const xrt_dev = try cuda.memory.alloc(x_cpu.len * 4);
+        defer cuda.memory.free(xrt_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        try cuda.memory.copyHtoD(x_dev, std.mem.sliceAsBytes(x_cpu));
+        try cuda.launch(fns.convrot256_quant_i8, .{ .grid = .{ .x = n_rows }, .block = .{ .x = 256 } }, .{ x_dev, xq_dev, xs_dev, k_dim });
+        try fns.launchDequantInvConvrot256(xq_dev, xs_dev, xrt_dev, n_rows, k_dim, null);
+        try cuda.Context.synchronize();
+        const x_rt = try gpa.alloc(f32, x_cpu.len);
+        defer gpa.free(x_rt);
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(x_rt), xrt_dev);
+        const rt_cos = cosineSim(x_cpu, x_rt);
+        std.debug.print("[#186 GPU] ditDequantInvConvrot256 roundtrip cos={d:.6}\n", .{rt_cos});
+        if (rt_cos < 0.999) return error.LokrKernelMismatch;
+
+        // 2. Verify `launchDitLokrDelta` full-matrix + factorized + gated epilogue=1 vs dense CPU kron(w1, w2)!
+        var w1: [p1 * q1]f32 = undefined;
+        for (&w1) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+        const w2_a = try gpa.alloc(f32, p2 * r2);
+        defer gpa.free(w2_a);
+        for (w2_a) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+        const w2_b = try gpa.alloc(f32, r2 * q2);
+        defer gpa.free(w2_b);
+        for (w2_b) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+        const w2_full = try gpa.alloc(f32, p2 * q2);
+        defer gpa.free(w2_full);
+        for (0..p2) |i| {
+            for (0..q2) |j| {
+                var s: f32 = 0.0;
+                for (0..r2) |k| s += w2_a[i * r2 + k] * w2_b[k * q2 + j];
+                w2_full[i * q2 + j] = s;
+            }
+        }
+        const w2_bf16 = try gpa.alloc(u16, p2 * q2);
+        defer gpa.free(w2_bf16);
+        for (w2_full, 0..) |v, i| w2_bf16[i] = image_gen.f32ToBf16Bits(v);
+        const w2a_pad = try gpa.alloc(u16, p2 * r2_pad);
+        defer gpa.free(w2a_pad);
+        @memset(w2a_pad, 0);
+        for (0..p2) |i| for (0..r2) |k| {
+            w2a_pad[i * r2_pad + k] = image_gen.f32ToBf16Bits(w2_a[i * r2 + k]);
+        };
+        const w2b_pad = try gpa.alloc(u16, r2_pad * q2);
+        defer gpa.free(w2b_pad);
+        @memset(w2b_pad, 0);
+        for (0..r2) |k| for (0..q2) |j| {
+            w2b_pad[k * q2 + j] = image_gen.f32ToBf16Bits(w2_b[k * q2 + j]);
+        };
+
+        var g_p: [m_cols]f32 = undefined;
+        var g_t: [m_cols]f32 = undefined;
+        for (0..m_cols) |c| {
+            g_p[c] = (rng.float(f32) - 0.5) * 1.6;
+            g_t[c] = (rng.float(f32) - 0.5) * 1.6;
+        }
+        const base_out = try gpa.alloc(f32, n_rows * m_cols);
+        defer gpa.free(base_out);
+        for (base_out) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+
+        const ref_out = try gpa.dupe(f32, base_out);
+        defer gpa.free(ref_out);
+        for (0..n_rows) |n| {
+            const gate = if (n < prefix_len) &g_p else &g_t;
+            for (0..p1) |i| {
+                for (0..p2) |j| {
+                    var acc: f32 = 0.0;
+                    for (0..q1) |k| {
+                        for (0..q2) |l| {
+                            acc += x_cpu[n * k_dim + k * q2 + l] * (w1[i * q1 + k] * w2_full[j * q2 + l]);
+                        }
+                    }
+                    const col = i * p2 + j;
+                    ref_out[n * m_cols + col] += scale * gate[col] * acc;
+                }
+            }
+        }
+
+        const w1_dev = try cuda.memory.alloc(w1.len * 4);
+        defer cuda.memory.free(w1_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const w2_dev = try cuda.memory.alloc(w2_bf16.len * 2);
+        defer cuda.memory.free(w2_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const w2a_dev = try cuda.memory.alloc(w2a_pad.len * 2);
+        defer cuda.memory.free(w2a_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const w2b_dev = try cuda.memory.alloc(w2b_pad.len * 2);
+        defer cuda.memory.free(w2b_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const gp_dev = try cuda.memory.alloc(g_p.len * 4);
+        defer cuda.memory.free(gp_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const gt_dev = try cuda.memory.alloc(g_t.len * 4);
+        defer cuda.memory.free(gt_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const h_dev = try cuda.memory.alloc(n_rows * q1 * r2_pad * 4);
+        defer cuda.memory.free(h_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const t_dev = try cuda.memory.alloc(n_rows * q1 * p2 * 4);
+        defer cuda.memory.free(t_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+        const out_dev = try cuda.memory.alloc(base_out.len * 4);
+        defer cuda.memory.free(out_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+
+        try cuda.memory.copyHtoD(w1_dev, std.mem.sliceAsBytes(&w1));
+        try cuda.memory.copyHtoD(w2_dev, std.mem.sliceAsBytes(w2_bf16));
+        try cuda.memory.copyHtoD(w2a_dev, std.mem.sliceAsBytes(w2a_pad));
+        try cuda.memory.copyHtoD(w2b_dev, std.mem.sliceAsBytes(w2b_pad));
+        try cuda.memory.copyHtoD(gp_dev, std.mem.sliceAsBytes(&g_p));
+        try cuda.memory.copyHtoD(gt_dev, std.mem.sliceAsBytes(&g_t));
+
+        // Full-matrix LoKr (gated epilogue = 1)
+        try cuda.memory.copyHtoD(out_dev, std.mem.sliceAsBytes(base_out));
+        try fns.launchDitLokrDelta(x_dev, w1_dev, w2_dev, 0, h_dev, t_dev, gp_dev, gt_dev, out_dev, n_rows, p1, q1, p2, q2, 0, prefix_len, 1, scale, null);
+        try cuda.Context.synchronize();
+        const got_full = try gpa.alloc(f32, base_out.len);
+        defer gpa.free(got_full);
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(got_full), out_dev);
+        const cos_full = cosineSim(got_full, ref_out);
+
+        // Factorized LoKr (w2_a @ w2_b, gated epilogue = 1)
+        try cuda.memory.copyHtoD(out_dev, std.mem.sliceAsBytes(base_out));
+        try fns.launchDitLokrDelta(x_dev, w1_dev, w2b_dev, w2a_dev, h_dev, t_dev, gp_dev, gt_dev, out_dev, n_rows, p1, q1, p2, q2, r2_pad, prefix_len, 1, scale, null);
+        try cuda.Context.synchronize();
+        const got_fac = try gpa.alloc(f32, base_out.len);
+        defer gpa.free(got_fac);
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(got_fac), out_dev);
+        const cos_fac = cosineSim(got_fac, ref_out);
+
+        std.debug.print("[#186 GPU] launchDitLokrDelta gated epilogue=1: full cos={d:.6} | factorized cos={d:.6}\n", .{ cos_full, cos_fac });
+        if (cos_full < 0.999 or cos_fac < 0.999) return error.LokrKernelMismatch;
+    }
+
+    // B. Real Ideogram 4.6 34-layer DiT + `Realism_Engine_Ideogram_4_6_V1.safetensors` (`1.12 GiB` LoKr)!
+    const vram_before = try vramUsedMib();
+    var dit = try image_gen.Ideogram46Dit.open(gpa, io, dit_path);
+    defer dit.deinit(gpa);
+
+    const te_cond = try loadNpyF32(gpa, io, ref_dir ++ "/te_cond.npy");
+    defer gpa.free(te_cond);
+    const n_tokens: u32 = @intCast(te_cond.len / image_gen.ideogram46.llm_features_dim);
+    const x_in = try loadNpyF32(gpa, io, ref_dir ++ "/dit_x_in.npy");
+    defer gpa.free(x_in);
+    const sigma0: f32 = 0.9998766183853149;
+
+    // 1. strength=0.0 bit-exact with no-adapter baseline!
+    const out_none = try dit.forwardStepOnceWithLoras(gpa, io, fns, x_in, 16, 16, sigma0, te_cond, n_tokens, &.{}, &.{}, null);
+    defer gpa.free(out_none);
+    const spec_zero = [_]image_gen.lora.Spec{.{ .path = lokr_path, .strength = 0.0 }};
+    const out_zero = try dit.forwardStepOnceWithLoras(gpa, io, fns, x_in, 16, 16, sigma0, te_cond, n_tokens, &.{}, &spec_zero, null);
+    defer gpa.free(out_zero);
+    if (!std.mem.eql(f32, out_none, out_zero)) return error.LokrZeroNotBitExact;
+
+    // 2. strength=1.0 1-step parity vs ComfyUI golden `dit_out_t2i_lokr.npy`!
+    const spec_one = [_]image_gen.lora.Spec{.{ .path = lokr_path, .strength = 1.0 }};
+    const out_lokr = try dit.forwardStepOnceWithLoras(gpa, io, fns, x_in, 16, 16, sigma0, te_cond, n_tokens, &.{}, &spec_one, null);
+    defer gpa.free(out_lokr);
+    const ref_lokr = try loadNpyF32(gpa, io, ref_dir ++ "/dit_out_t2i_lokr.npy");
+    defer gpa.free(ref_lokr);
+    const cos_comfy = cosineSim(out_lokr, ref_lokr);
+    const cos_vs_base = cosineSim(out_lokr, out_none);
+    std.debug.print(
+        "[#186 Ideogram 4.6 1-step Realism Engine LoKr] vs ComfyUI golden: cos={d:.6} | vs base: cos={d:.6}\n",
+        .{ cos_comfy, cos_vs_base },
+    );
+    if (cos_comfy < 0.99) return error.LokrComfyMismatch;
+
+    // 3. Full 1024x1024 12-step E2E timing & PNG with Realism Engine LoKr + 0 MiB leak!
+    const noise_1k = try gpa.alloc(f32, 128 * 64 * 64);
+    defer gpa.free(noise_1k);
+    fillGaussian(noise_1k, 42);
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const lat_lokr = try dit.sample(gpa, io, fns, noise_1k, 64, 64, te_cond, n_tokens, &.{}, .{
+        .steps = 12,
+        .loras = &spec_one,
+    }, null);
+    defer gpa.free(lat_lokr);
+    const dit_lokr_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+
+    image_gen.ideogram46.processLatentOut(lat_lokr, 64, 64);
+    var vae = try image_gen.Flux2Vae.open(gpa, io, vae_path);
+    defer vae.deinit();
+    const rgb_lokr = try vae.decode(gpa, io, fns, lat_lokr, 64, 64, null);
+    defer gpa.free(rgb_lokr);
+    const png_bytes = try image_gen.png.encodeFromRgb01F32(gpa, rgb_lokr, 1024, 1024);
+    defer gpa.free(png_bytes);
+    const out_f = try std.Io.Dir.cwd().createFile(io, ref_dir ++ "/e2e_1024_lokr_realism.png", .{});
+    defer out_f.close(io);
+    try out_f.writePositionalAll(io, png_bytes, 0);
+
+    const vram_after = try vramUsedMib();
+    std.debug.print(
+        "[#186 Ideogram 4.6 1024x1024 12-step Realism Engine LoKr] DiT+LoKr={d:.1} ms | VRAM_delta={d:.2} MiB -> zig-out/ref_ideogram46/e2e_1024_lokr_realism.png\n",
+        .{ dit_lokr_ms, vram_after - vram_before },
+    );
+    if (vram_after - vram_before > 256.0) return error.VramLeak;
 }

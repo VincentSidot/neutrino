@@ -181,6 +181,22 @@ pub const QwenImage21Dit = struct {
         extra_lora_bytes: u64,
         max_lora_rank_pad: u32,
     ) u64 {
+        return self.estimateSessionVramBytesWithAdapters(h_lat, w_lat, n_txt, ref_latents, use_prefix_cache, .{
+            .weight_bytes = extra_lora_bytes,
+            .max_rank_pad = max_lora_rank_pad,
+        });
+    }
+
+    /// Estimate exact peak VRAM bytes including LoRA + LoKr weights and scratch (`#186`).
+    pub fn estimateSessionVramBytesWithAdapters(
+        self: *const QwenImage21Dit,
+        h_lat: u32,
+        w_lat: u32,
+        n_txt: u32,
+        ref_latents: []const RefLatent,
+        use_prefix_cache: bool,
+        adapter_est: lora_mod.VramEstimate,
+    ) u64 {
         const img_len: u32 = h_lat * w_lat;
         var prefix_len: u32 = n_txt;
         for (ref_latents) |ref| prefix_len += ref.h_lat * ref.w_lat;
@@ -191,9 +207,9 @@ pub const QwenImage21Dit = struct {
             n_scratch,
             total_len,
             if (use_cache) prefix_len else 0,
-            max_lora_rank_pad,
+            adapter_est,
         );
-        return alignUp(self.layout.total_bytes, 256) + alignUp(extra_lora_bytes, 256) + scratch_layout.total_bytes;
+        return alignUp(self.layout.total_bytes, 256) + alignUp(adapter_est.weight_bytes, 256) + scratch_layout.total_bytes;
     }
 
     /// Ephemerally stream the 6.76 GiB weights to VRAM and return an RAII GPU session.
@@ -260,10 +276,15 @@ pub const QwenImage21Dit = struct {
             self.* = undefined;
         }
 
-        fn maxLoraRankPad(self: *const Session) u32 {
-            var m: u32 = 0;
-            for (self.loras[0..self.loras_len]) |l| m = @max(m, l.max_rank_pad);
-            return m;
+        fn adapterEst(self: *const Session) lora_mod.VramEstimate {
+            return lora_mod.estimateLoadedScratch(self.loras[0..self.loras_len]);
+        }
+
+        fn hasLokrOn(self: *const Session, layer_idx: usize, proj: lora_mod.Proj) bool {
+            for (self.loras[0..self.loras_len]) |*dl| {
+                if (dl.hasLokrOn(layer_idx, @backingInt(proj))) return true;
+            }
+            return false;
         }
 
         /// Execute a single denoising forward pass (`v_pred[h_lat, w_lat, 64]`).
@@ -300,7 +321,7 @@ pub const QwenImage21Dit = struct {
                 n_scratch,
                 plan.total_len,
                 if (use_prefix_cache) plan.prefix_len else 0,
-                self.maxLoraRankPad(),
+                self.adapterEst(),
             );
             defer scratch.deinit();
 
@@ -351,7 +372,7 @@ pub const QwenImage21Dit = struct {
         ) Error![]f32 {
             var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, &.{}, &.{});
             defer plan.deinit(gpa);
-            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, plan.total_len, plan.total_len, 0, self.maxLoraRankPad());
+            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, plan.total_len, plan.total_len, 0, self.adapterEst());
             defer scratch.deinit();
             try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
             try self.computeModulation(&scratch, timestep, stream);
@@ -441,7 +462,7 @@ pub const QwenImage21Dit = struct {
                 n_scratch,
                 max_total_len,
                 if (use_cache) plan.prefix_len else 0,
-                self.maxLoraRankPad(),
+                self.adapterEst(),
             );
             defer scratch.deinit();
 
@@ -864,6 +885,7 @@ pub const QwenImage21Dit = struct {
             proj: lora_mod.Proj,
             xq: DevicePtr,
             xs: DevicePtr,
+            x_f32: DevicePtr,
             g_p: DevicePtr,
             g_t: DevicePtr,
             out: DevicePtr,
@@ -874,26 +896,24 @@ pub const QwenImage21Dit = struct {
             epilogue: u32,
             stream: ?cuda.Stream,
         ) cuda.Error!void {
-            for (self.loras[0..self.loras_len]) |dl| {
-                const p = dl.blocks[layer_idx][@backingInt(proj)] orelse continue;
-                if (p.scale == 0.0) continue;
-                try self.fns.launchDitLoraDelta(
+            for (self.loras[0..self.loras_len]) |*dl| {
+                try dl.applyProj(
+                    self.fns,
+                    layer_idx,
+                    @backingInt(proj),
                     xq,
                     xs,
-                    dl.dev_buf + p.a_off,
-                    dl.dev_buf + p.b_off,
+                    x_f32,
                     sc.lora_h_dev,
+                    sc.lokr_t_dev,
                     g_p,
                     g_t,
                     out,
                     n_rows,
                     m_cols,
                     k_dim,
-                    p.rank,
-                    p.rank_pad,
                     prefix_len,
                     epilogue,
-                    p.scale,
                     stream,
                 );
             }
@@ -919,12 +939,17 @@ pub const QwenImage21Dit = struct {
                 .stream = stream,
             }, .{ sc.x_dev, s1_p, s1_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
 
+            const need_qkv_lokr = self.hasLokrOn(layer_idx, .to_q) or self.hasLokrOn(layer_idx, .to_k) or self.hasLokrOn(layer_idx, .to_v);
+            if (need_qkv_lokr) {
+                try self.fns.launchDequantInvConvrot256(sc.xq_dev, sc.xs_dev, sc.attn_out, n_rows, inner_dim, stream);
+            }
+
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_q, 0, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
-            try self.applyLora(sc, layer_idx, .to_q, sc.xq_dev, sc.xs_dev, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_q, sc.xq_dev, sc.xs_dev, sc.attn_out, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_k, 0, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
-            try self.applyLora(sc, layer_idx, .to_k, sc.xq_dev, sc.xs_dev, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_k, sc.xq_dev, sc.xs_dev, sc.attn_out, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_v, 0, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
-            try self.applyLora(sc, layer_idx, .to_v, sc.xq_dev, sc.xs_dev, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_v, sc.xq_dev, sc.xs_dev, sc.attn_out, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
 
             try cuda.launch(self.fns.dit_rms_rope_3d, .{
                 .grid = .{ .x = n_rows, .y = num_heads },
@@ -991,7 +1016,7 @@ pub const QwenImage21Dit = struct {
                 1,
                 stream,
             );
-            try self.applyLora(sc, layer_idx, .to_out, sc.xq_dev, sc.xs_dev, g1_p, g1_t, sc.x_dev, n_rows, inner_dim, inner_dim, prefix_len, 1, stream);
+            try self.applyLora(sc, layer_idx, .to_out, sc.xq_dev, sc.xs_dev, sc.attn_out, g1_p, g1_t, sc.x_dev, n_rows, inner_dim, inner_dim, prefix_len, 1, stream);
 
             // Modulated norm2 + ConvRot -> gate_up GEMM -> fused SwiGLU+ConvRot -> mlp.out + gated residual!
             try cuda.launch(self.fns.dit_mod_ln_convrot, .{
@@ -1000,8 +1025,11 @@ pub const QwenImage21Dit = struct {
                 .stream = stream,
             }, .{ sc.x_dev, s2_p, s2_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
 
+            if (self.hasLokrOn(layer_idx, .gate_up)) {
+                try self.fns.launchDequantInvConvrot256(sc.xq_dev, sc.xs_dev, sc.q_dev, n_rows, inner_dim, stream);
+            }
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.gate_up, 0, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
-            try self.applyLora(sc, layer_idx, .gate_up, sc.xq_dev, sc.xs_dev, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .gate_up, sc.xq_dev, sc.xs_dev, sc.q_dev, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
 
             try cuda.launch(self.fns.dit_swiglu_convrot, .{
                 .grid = .{ .x = n_rows },
@@ -1009,8 +1037,11 @@ pub const QwenImage21Dit = struct {
                 .stream = stream,
             }, .{ sc.gate_up_dev, sc.xq_dev, sc.xs_dev, mlp_hidden });
 
+            if (self.hasLokrOn(layer_idx, .mlp_out)) {
+                try self.fns.launchDequantInvConvrot256(sc.xq_dev, sc.xs_dev, sc.gate_up_dev, n_rows, mlp_hidden, stream);
+            }
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.mlp_out, sc.x_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
-            try self.applyLora(sc, layer_idx, .mlp_out, sc.xq_dev, sc.xs_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
+            try self.applyLora(sc, layer_idx, .mlp_out, sc.xq_dev, sc.xs_dev, sc.gate_up_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
         }
 
         fn launchGemmI8(
@@ -1096,6 +1127,7 @@ const WorkScratch = struct {
     prefix_k_bf16: DevicePtr,
     prefix_v_bf16: DevicePtr,
     lora_h_dev: DevicePtr,
+    lokr_t_dev: DevicePtr,
 
     const Layout = struct {
         o_x: u64,
@@ -1116,10 +1148,11 @@ const WorkScratch = struct {
         o_pk: u64,
         o_pv: u64,
         o_lh: u64,
+        o_lt: u64,
         total_bytes: u64,
     };
 
-    fn computeLayout(n_work: u32, total_len: u32, cache_prefix_len: u32, max_lora_rank_pad: u32) Layout {
+    fn computeLayout(n_work: u32, total_len: u32, cache_prefix_len: u32, adapter_est: lora_mod.VramEstimate) Layout {
         const nw: u64 = n_work;
         const nt: u64 = total_len;
         const ncp: u64 = cache_prefix_len;
@@ -1145,7 +1178,8 @@ const WorkScratch = struct {
         const pkv_bytes = @as(u64, num_layers) * ncp * inner_dim * @sizeOf(u16);
         const o_pk = bump(&cur, pkv_bytes);
         const o_pv = bump(&cur, pkv_bytes);
-        const o_lh = bump(&cur, nw * @as(u64, max_lora_rank_pad) * @sizeOf(f32));
+        const o_lh = bump(&cur, adapter_est.hScratchBytes(n_work));
+        const o_lt = bump(&cur, adapter_est.tScratchBytes(n_work));
         return .{
             .o_x = o_x,
             .o_q = o_q,
@@ -1165,12 +1199,13 @@ const WorkScratch = struct {
             .o_pk = o_pk,
             .o_pv = o_pv,
             .o_lh = o_lh,
+            .o_lt = o_lt,
             .total_bytes = cur,
         };
     }
 
-    fn alloc(vram_ceiling: u64, n_work: u32, total_len: u32, cache_prefix_len: u32, max_lora_rank_pad: u32) Error!WorkScratch {
-        const lay = computeLayout(n_work, total_len, cache_prefix_len, max_lora_rank_pad);
+    fn alloc(vram_ceiling: u64, n_work: u32, total_len: u32, cache_prefix_len: u32, adapter_est: lora_mod.VramEstimate) Error!WorkScratch {
+        const lay = computeLayout(n_work, total_len, cache_prefix_len, adapter_est);
         try cuda.transfer.checkVramCeiling(vram_ceiling, lay.total_bytes);
         const arena = try cuda.memory.alloc(lay.total_bytes);
         return .{
@@ -1193,6 +1228,7 @@ const WorkScratch = struct {
             .prefix_k_bf16 = arena + lay.o_pk,
             .prefix_v_bf16 = arena + lay.o_pv,
             .lora_h_dev = arena + lay.o_lh,
+            .lokr_t_dev = arena + lay.o_lt,
         };
     }
 

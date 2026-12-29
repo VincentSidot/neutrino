@@ -379,7 +379,7 @@ fn handleImageRequest(
             resolved_lora_paths[idx] = abs_p;
             var rbuf: [160]u8 = undefined;
             const chk = try cat.inspectByPath(gpa, io, rl.id, abs_p, &rbuf);
-            if (!chk.compatible_qwen21) {
+            if (!chk.isCompatible(backend.meta.family)) {
                 const reason = if (chk.reason_len > 0) rbuf[0..chk.reason_len] else "made for another model";
                 try media_store_mod.respondCodedError(req, .bad_request, "lora_wrong_model", reason);
                 return;

@@ -3709,3 +3709,91 @@ inline fn fastTanh(x: f32) f32 {
     const t = (1.0 - e) / (1.0 + e);
     return if (x >= 0.0) t else -t;
 }
+
+/// Dequantize rowwise INT8 ConvRot-256 activations `(x_q, x_scale)` and apply the involutive
+/// inverse transform (`H_256^-1 == H_256`) back to unrotated `f32` (`#186`, used only when a
+/// LoKr adapter is active; zero overhead on non-LoKr paths).
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires `k_dim` multiple of 256.
+export fn ditDequantInvConvrot256(
+    x_q: [*]align(16) const u32,
+    x_scale: [*]const f32,
+    out_f32: [*]align(16) f32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const V4f = @Vector(4, f32);
+    const xs: f32 = x_scale[row];
+    const src_u32 = x_q + @as(usize, row) * (k_dim >> 2);
+    const dst_v4: [*]align(16) V4f = @ptrCast(@alignCast(out_f32 + @as(usize, row) * k_dim));
+    const n_groups: u32 = k_dim >> 8;
+
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        const w0: u32 = src_u32[base >> 2];
+        const w1: u32 = src_u32[(base >> 2) + 1];
+        var v: [8]f32 = .{
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w0)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w0 >> 8)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w0 >> 16)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w0 >> 24)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w1)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w1 >> 8)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w1 >> 16)))))) * xs,
+            @as(f32, @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(w1 >> 24)))))) * xs,
+        };
+        convrot256Warp(&v);
+        const b4: u32 = base >> 2;
+        dst_v4[b4] = .{ v[0], v[1], v[2], v[3] };
+        dst_v4[b4 + 1] = .{ v[4], v[5], v[6], v[7] };
+    }
+}
+
+/// Kronecker `w1` contraction + scaled accumulation for LoKr adapters (`#186`):
+/// Given `t_in[n_rows * q1, p2] = reshape(x, [n_rows * q1, q2]) @ w2[p2, q2]^T` and `w1_f32[p1, q1]`:
+///   `out[row, i * p2 + j] += scale * [gate[row, col] *] sum_{k=0..q1-1} w1_f32[i, k] * t_in[(row * q1 + k) * p2 + j]`
+/// where `epilogue == 0` is ungated add and `epilogue == 1` multiplies by `gate_prefix[col]`
+/// for `row < prefix_len` or `gate_target[col]` for `row >= prefix_len`.
+/// Grid: (ceil(p1 * p2 / 256), n_rows, 1), Block: (256, 1, 1).
+export fn ditLokrContractAdd(
+    t_in: [*]const f32,
+    w1_f32: [*]const f32,
+    gate_prefix: [*]const f32,
+    gate_target: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    p1: u32,
+    q1: u32,
+    p2: u32,
+    prefix_len: u32,
+    epilogue: u32,
+    scale: f32,
+) callconv(.kernel) void {
+    const col: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const row: u32 = @workGroupId(1);
+    const m_cols: u32 = p1 * p2;
+    if (row >= n_rows or col >= m_cols) return;
+
+    const i: u32 = col / p2;
+    const j: u32 = col % p2;
+    const w1_row = w1_f32 + @as(usize, i) * q1;
+    const t_base: usize = @as(usize, row) * q1;
+
+    var acc: f32 = 0.0;
+    var k: u32 = 0;
+    while (k < q1) : (k += 1) {
+        acc = @mulAdd(f32, w1_row[k], t_in[(t_base + k) * p2 + j], acc);
+    }
+
+    const dst_idx: usize = @as(usize, row) * m_cols + col;
+    if (epilogue == 1) {
+        const g_ptr = if (row < prefix_len) gate_prefix else gate_target;
+        out[dst_idx] = @mulAdd(f32, acc * scale, g_ptr[col], out[dst_idx]);
+    } else {
+        out[dst_idx] = @mulAdd(f32, acc, scale, out[dst_idx]);
+    }
+}

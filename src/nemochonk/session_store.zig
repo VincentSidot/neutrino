@@ -732,6 +732,16 @@ pub const SessionStore = struct {
         vision_hash: u64,
         image_token_id: u32,
     ) ?*SessionEntry {
+        return self.findBestPrefixWithQuery(prompt_ids, l3_cache.VisionPrefixQuery.legacy(vision_hash, image_token_id));
+    }
+
+    /// Searches ALL stored branches for the longest exact strict prefix of `prompt_ids`
+    /// matching prefix-local vision boundaries in `query` (`#193`).
+    pub fn findBestPrefixWithQuery(
+        self: *SessionStore,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+    ) ?*SessionEntry {
         var best_idx: ?usize = null;
         var best_len: usize = 0;
         var best_tick: u64 = 0;
@@ -739,11 +749,9 @@ pub const SessionStore = struct {
         for (self.entries.items, 0..) |*e, i| {
             const n = e.tokens.len;
             if (n == 0 or n >= prompt_ids.len) continue;
-            if (e.vision_hash != vision_hash) continue;
             if (n < best_len) continue;
             if (n == best_len and e.last_used_tick <= best_tick) continue;
-            if (!std.mem.eql(u32, prompt_ids[0..n], e.tokens)) continue;
-            if (vision_hash != 0 and std.mem.findScalar(u32, prompt_ids[n..], image_token_id) != null) continue;
+            if (!query.matchesEntry(prompt_ids, e.tokens, e.vision_hash)) continue;
             best_idx = i;
             best_len = n;
             best_tick = e.last_used_tick;
@@ -1040,4 +1048,55 @@ test "SessionStore byte-cap eviction and OOM safety (#129)" {
         }
     }.run;
     try std.testing.checkAllAllocationFailures(gpa, oom_test, .{});
+}
+
+test "SessionStore findBestPrefixWithQuery matches prefix-local vision boundaries (#193)" {
+    const gpa = std.testing.allocator;
+    const vp = l3_cache.vision_prefix;
+    const img: u32 = 10;
+    const brk: u32 = 12;
+    const end: u32 = 13;
+    const row_bytes = 8;
+
+    const pic1: [2 * row_bytes]u8 = @splat(1);
+    const pic2: [2 * row_bytes]u8 = @splat(2);
+    const pic2_alt: [2 * row_bytes]u8 = @splat(9);
+    const h1 = vp.hashEmbedBytes(&pic1);
+    const h12 = vp.hashEmbedBytes(&(pic1 ++ pic2));
+
+    const p0 = [_]u32{ 1, 50, 51 };
+    const p1 = [_]u32{ 1, 50, 51, img, brk, img, end, 60 };
+    const p2 = [_]u32{ 1, 50, 51, img, brk, img, end, 60, img, brk, img, end, 70 };
+    const p_mid = [_]u32{ 1, 50, 51, img, brk }; // invalid mid-picture snapshot
+
+    var store = SessionStore.init(gpa, 8, 64 << 20);
+    defer store.deinit();
+    _ = try store.putAutoBranch(&p0, 0, null, null, 0, false);
+    _ = try store.putAutoBranch(&p1, h1, null, null, 0, false);
+    _ = try store.putAutoBranch(&p2, h12, null, null, 0, false);
+    _ = try store.putAutoBranch(&p_mid, h1, null, null, 0, false);
+
+    // 1. Adding Pic2 at the end reuses p1 (holding Pic1).
+    const b12 = try vp.buildBoundariesFromBytes(gpa, &(pic1 ++ pic2), row_bytes, &.{ 2, 2 });
+    defer gpa.free(b12);
+    const q12: l3_cache.VisionPrefixQuery = .{ .image_token_id = img, .image_break_token_id = brk, .image_end_token_id = end, .boundaries = b12 };
+    const prompt_add2 = p1 ++ [_]u32{ img, brk, img, end, 71 };
+    const hit1 = store.findBestPrefixWithQuery(&prompt_add2, q12) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, p1.len), hit1.tokens.len);
+
+    // 2. Replacing Pic2 in the middle skips p2 and reuses p1.
+    const b_alt2 = try vp.buildBoundariesFromBytes(gpa, &(pic1 ++ pic2_alt), row_bytes, &.{ 2, 2 });
+    defer gpa.free(b_alt2);
+    const q_alt2: l3_cache.VisionPrefixQuery = .{ .image_token_id = img, .image_break_token_id = brk, .image_end_token_id = end, .boundaries = b_alt2 };
+    const prompt_alt2 = p2 ++ [_]u32{71};
+    const hit2 = store.findBestPrefixWithQuery(&prompt_alt2, q_alt2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, p1.len), hit2.tokens.len);
+
+    // 3. Replacing Pic1 with same token count refuses p1 and p_mid, falling back to text-only p0.
+    const b_alt1 = try vp.buildBoundariesFromBytes(gpa, &pic2_alt, row_bytes, &.{2});
+    defer gpa.free(b_alt1);
+    const q_alt1: l3_cache.VisionPrefixQuery = .{ .image_token_id = img, .image_break_token_id = brk, .image_end_token_id = end, .boundaries = b_alt1 };
+    const prompt_alt1 = p1 ++ [_]u32{61};
+    const hit3 = store.findBestPrefixWithQuery(&prompt_alt1, q_alt1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, p0.len), hit3.tokens.len);
 }

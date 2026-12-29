@@ -390,7 +390,19 @@ pub const DiskCache = struct {
         image_token_id: u32,
         kv_key_id: ?[]const u8,
     ) Allocator.Error!?u64 {
-        var snap = (self.findBestPrefixAndLoadForKey(store.gpa, prompt_ids, req_vis_hash, image_token_id, kv_key_id) catch |err| switch (err) {
+        return self.promoteIntoStoreWithQuery(store, prompt_ids, l3_cache.VisionPrefixQuery.legacy(req_vis_hash, image_token_id), kv_key_id);
+    }
+
+    /// Loads the longest matching L3 NVMe checkpoint matching prefix-local vision `query` (`#193`)
+    /// and promotes it into `store`.
+    pub fn promoteIntoStoreWithQuery(
+        self: *DiskCache,
+        store: *session_store_mod.SessionStore,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+        kv_key_id: ?[]const u8,
+    ) Allocator.Error!?u64 {
+        var snap = (self.findBestPrefixAndLoadWithQuery(store.gpa, prompt_ids, query, kv_key_id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         }) orelse return null;
@@ -423,6 +435,16 @@ pub const DiskCache = struct {
         return self.store.findBestPrefixIndexForKey(prompt_ids, vision_hash, image_token_id, kv_key_id);
     }
 
+    /// Finds the index of the longest strict prefix matching prefix-local vision `query` (`#193`).
+    pub fn findBestPrefixIndexWithQuery(
+        self: *const DiskCache,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+        kv_key_id: ?[]const u8,
+    ) ?usize {
+        return self.store.findBestPrefixIndexWithQuery(prompt_ids, query, kv_key_id);
+    }
+
     /// Finds the longest matching persisted prefix for `(prompt_ids, vision_hash)`.
     pub fn findBestPrefixAndLoad(
         self: *DiskCache,
@@ -444,8 +466,20 @@ pub const DiskCache = struct {
         image_token_id: u32,
         kv_key_id: ?[]const u8,
     ) Error!?LoadedSnapshot {
+        return self.findBestPrefixAndLoadWithQuery(gpa, prompt_ids, l3_cache.VisionPrefixQuery.legacy(vision_hash, image_token_id), kv_key_id);
+    }
+
+    /// Finds the longest matching persisted prefix matching prefix-local vision `query` (`#193`),
+    /// loads and verifies its `.nckv` blob from NVMe on demand, and returns `LoadedSnapshot`.
+    pub fn findBestPrefixAndLoadWithQuery(
+        self: *DiskCache,
+        gpa: Allocator,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+        kv_key_id: ?[]const u8,
+    ) Error!?LoadedSnapshot {
         while (true) {
-            const idx = self.store.findBestPrefixIndexForKey(prompt_ids, vision_hash, image_token_id, kv_key_id) orelse {
+            const idx = self.store.findBestPrefixIndexWithQuery(prompt_ids, query, kv_key_id) orelse {
                 self.store.recordMiss();
                 return null;
             };

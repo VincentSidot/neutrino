@@ -13,6 +13,8 @@ pub const blob_io = @import("blob_io.zig");
 pub const crypto = @import("crypto.zig");
 /// Generic session-checkpoint L3 NVMe cold store (`NL3C0001` / `NL3E0001`).
 pub const checkpoint_store = @import("checkpoint_store.zig");
+/// Prefix-local multimodal vision hashing and boundary matching (`#193`).
+pub const vision_prefix = @import("vision_prefix.zig");
 
 /// Errors returned by L3 NVMe disk cache operations.
 pub const Error = blob_io.Error;
@@ -22,6 +24,10 @@ pub const Stats = blob_io.Stats;
 pub const CheckpointStore = checkpoint_store.CheckpointStore;
 /// Thread-safe daemon-scoped L3 key ring (`#160`).
 pub const KeyRing = crypto.KeyRing;
+/// Prefix-local vision matcher across live/RAM/disk prefix stores (`#193`).
+pub const VisionPrefixQuery = vision_prefix.VisionPrefixQuery;
+/// Cumulative vision hash checkpoint at a complete image boundary (`#193`).
+pub const ImageBoundary = vision_prefix.ImageBoundary;
 
 /// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).
 pub const hashNamespace = blob_io.hashNamespace;
@@ -42,6 +48,7 @@ test {
     _ = blob_io;
     _ = crypto;
     _ = checkpoint_store;
+    _ = vision_prefix;
     try @import("std").testing.expectEqual(@as(usize, 3), longestCommonPrefix(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }));
     try @import("std").testing.expectEqual(@as(usize, 0), longestCommonPrefix(&.{1}, &.{}));
 }

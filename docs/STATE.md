@@ -210,7 +210,15 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      in `neutrino-serve`): **`399 ms`** (`336×224`, `384` patches → `96` tokens), **`cos 0.999843`**
      vs PyTorch FP32 (`.q8_tf32`) / `0.9863` (`.q8_imma` via `#124` `ops.imma_gemm`), live OpenAI
      `/v1/chat/completions` `image_url` + MTP-2 decode + 1-pass `POST /v1/vision/score` `VQAScore`
-     (`red circle 0.9927`, `yellow square 0.9972`, `green triangle 0.0001`) verified end-to-end (`<= 21.4 GiB` card VRAM).
+     (`red circle 0.9927`, `yellow square 0.9972`, `green triangle 0.0001`) verified end-to-end (`<= 21.4 GiB` card VRAM),
+     plus **prefix-local multimodal KV/GDP/L3 reuse & `128 MiB` host-RAM `VisionEmbdCache`**
+     (`src/l3_cache/vision_prefix.zig`, `src/serve/{mm_vision,nemochonk_vision}.zig`, shared with Glimmer, `#193`:
+     prefixes match the cumulative Wyhash of only the first `k` complete images they hold across live branch,
+     prompt checkpoint, L2 `SessionStore`, and L3 `CheckpointStore` while rejecting mid-image cuts and
+     same-length image swaps and reading compatible pre-existing `.nckv`/`.glkv` files; only newly added
+     images encode on GPU; RTX 3090 `1950 MHz` `61 °C` 3.6k-sys + 2× `512×512` benchmark: adding 2nd image
+     **`1.654 s`** (`cached=4342/4745`, `ttft=857.2 ms`, vs `9.8 s` full re-prefill), same-image follow-up
+     **`0.530–0.686 s`** (`0 ms` Pixtral, `0 MiB` VRAM borrow), exact `temperature=0` `cached == uncached` parity).
    - **Correctness & SASS**: `67` NVPTX kernels, **`0` register spills**, `0 B` stack (`LDG.E.128`,
      `IDP.4A`, `IMMA.16832`, fused GDP/MQA/MoE Q8 GEMVs, plus `71.5–84.5 us` 2-stage radix GPU Top-K64); verified against official
      PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99957`,

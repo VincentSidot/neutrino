@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const log = std.log.scoped(.l3_cache);
 const blob_io = @import("blob_io.zig");
 const crypto = @import("crypto.zig");
+const vision_prefix = @import("vision_prefix.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -816,6 +817,17 @@ pub const CheckpointStore = struct {
         image_token_id: ?u32,
         kv_key_id: ?[]const u8,
     ) ?usize {
+        return self.findBestPrefixIndexWithQuery(prompt_ids, vision_prefix.VisionPrefixQuery.legacy(vision_hash, image_token_id), kv_key_id);
+    }
+
+    /// Finds the longest strict prefix matching `query` (prefix-local vision hashes, `#193`)
+    /// strictly isolated to `kv_key_id`'s vault/key domain (`0` disk I/O).
+    pub fn findBestPrefixIndexWithQuery(
+        self: *const CheckpointStore,
+        prompt_ids: []const u32,
+        query: vision_prefix.VisionPrefixQuery,
+        kv_key_id: ?[]const u8,
+    ) ?usize {
         var res = self.resolveKey(kv_key_id);
         defer res.wipe();
         const want_kid_hash: u64 = switch (res) {
@@ -832,15 +844,9 @@ pub const CheckpointStore = struct {
             if (e.key_id_hash != want_kid_hash) continue;
             const n = e.tokens.len;
             if (n == 0 or n >= prompt_ids.len or n >= self.max_ctx) continue;
-            if (e.vision_hash != vision_hash) continue;
             if (n < best_len) continue;
             if (n == best_len and e.last_used_tick <= best_tick) continue;
-            if (!std.mem.eql(u32, prompt_ids[0..n], e.tokens)) continue;
-            if (vision_hash != 0) {
-                if (image_token_id) |img_id| {
-                    if (std.mem.findScalar(u32, prompt_ids[n..], img_id) != null) continue;
-                }
-            }
+            if (!query.matchesEntry(prompt_ids, e.tokens, e.vision_hash)) continue;
             best_idx = i;
             best_len = n;
             best_tick = e.last_used_tick;

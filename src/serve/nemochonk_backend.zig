@@ -19,6 +19,7 @@ const backend_drivers = @import("backend_drivers.zig");
 const decode_policy = @import("decode_policy.zig");
 const drivers = @import("nemochonk_drivers.zig");
 const nc_vision = @import("nemochonk_vision.zig");
+const mm_vision = @import("mm_vision.zig");
 const scheduler = @import("scheduler.zig");
 const vision_http = @import("vision_http.zig");
 const metrics = @import("metrics.zig");
@@ -116,6 +117,7 @@ pub const NemoChonkBackend = struct {
     model_dir: []u8,
     has_vision: bool = false,
     pixtral_enc: ?vision.PixtralEncoder = null,
+    vision_cache: mm_vision.VisionEmbdCache,
     cached_breakdown: VramBreakdown = .{},
     sampling_presets: sampling_presets.PresetOverrides = .{},
 
@@ -220,6 +222,7 @@ pub const NemoChonkBackend = struct {
             .adapter = adapter,
             .model_dir = dir_owned,
             .has_vision = has_vision,
+            .vision_cache = mm_vision.VisionEmbdCache.init(gpa, 128 << 20),
             .sampling_presets = opts.sampling_presets,
         };
         if (has_vision) self.base.registerEphemeralVision(256 << 20);
@@ -257,6 +260,7 @@ pub const NemoChonkBackend = struct {
     pub fn deinit(self: *NemoChonkBackend) void {
         self.base.detachArbiterHooks(true);
         self.base.context.setCurrent() catch |err| log.warn("nemochonk deinit setCurrent failed: {t}", .{err});
+        self.vision_cache.deinit();
         if (self.pixtral_enc) |*pe| pe.deinit();
         self.adapter.deinit();
         self.tok.deinit();
@@ -726,10 +730,12 @@ pub const NemoChonkBackend = struct {
                 var vis_lease: ?vram_arbiter.Lease = null;
                 if (cs.raw_images.len > 0) {
                     if (!self.has_vision) break :blk .{ .err = error.VisionNotConfigured };
-                    const est_bytes = vision.PixtralEncoder.estimateVramBytes(cs.raw_images, .q8_tf32);
-                    const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
-                    if (!lease.granted) break :blk .{ .err = error.OutOfMemory };
-                    vis_lease = lease;
+                    const est_bytes = nc_vision.estimateMissingVramBytes(self.base.gpa, &self.vision_cache, cs.raw_images);
+                    if (est_bytes > 0) {
+                        const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
+                        if (!lease.granted) break :blk .{ .err = error.OutOfMemory };
+                        vis_lease = lease;
+                    }
                 }
                 defer if (vis_lease) |lease| self.activeArbiter().release(lease, false, self.base.nowMs());
 
@@ -741,16 +747,15 @@ pub const NemoChonkBackend = struct {
                 self.base.context.setCurrent() catch break :blk .{ .err = error.CallbackFailed };
 
                 var eff_prompt: []const u32 = cs.tokens;
-                var expanded_owned: ?[]u32 = null;
-                defer if (expanded_owned) |buf| self.base.gpa.free(buf);
-                var embeds_owned: ?[][nemochonk.engine.dim]f32 = null;
-                defer if (embeds_owned) |buf| self.base.gpa.free(buf);
+                var prep_owned: ?nc_vision.ExpandedVision = null;
+                defer if (prep_owned) |*p| p.deinit(self.base.gpa);
 
                 if (cs.raw_images.len > 0) {
                     const prep = nc_vision.encodeAndExpandImages(
                         self.base.gpa,
                         self.base.io,
                         &self.pixtral_enc,
+                        &self.vision_cache,
                         self.model_dir,
                         self.base.liveCeilingMib(),
                         &self.tok,
@@ -761,14 +766,13 @@ pub const NemoChonkBackend = struct {
                     ) catch |err| {
                         break :blk .{ .err = mapSessionError(err) };
                     };
-                    expanded_owned = prep.expanded;
-                    embeds_owned = prep.embeds;
+                    prep_owned = prep;
                     eff_prompt = prep.expanded;
                 }
 
                 const sid = self.adapter.createSessionWithPrivacy(
                     eff_prompt,
-                    embeds_owned,
+                    if (prep_owned) |p| p.embeds else null,
                     self.tok.image_token_id,
                     cs.no_disk_cache,
                     cs.kv_key_id,
@@ -905,10 +909,14 @@ pub const NemoChonkBackend = struct {
         const yes_id = nc_vision.resolveAnswerTokenId(&self.tok, ra, "Yes", " Yes") orelse return error.CallbackFailed;
         const no_id = nc_vision.resolveAnswerTokenId(&self.tok, ra, "No", " No") orelse return error.CallbackFailed;
 
-        const est_bytes = vision.PixtralEncoder.estimateVramBytes(images, .q8_tf32);
-        const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
-        if (!lease.granted) return error.OutOfMemory;
-        defer self.activeArbiter().release(lease, false, self.base.nowMs());
+        const est_bytes = nc_vision.estimateMissingVramBytes(self.base.gpa, &self.vision_cache, images);
+        var vis_lease: ?vram_arbiter.Lease = null;
+        if (est_bytes > 0) {
+            const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
+            if (!lease.granted) return error.OutOfMemory;
+            vis_lease = lease;
+        }
+        defer if (vis_lease) |l| self.activeArbiter().release(l, false, self.base.nowMs());
 
         _ = self.base.queued_requests.fetchAdd(1, .acq_rel);
         self.base.engine_mu.lockUncancelable(self.base.io);
@@ -926,6 +934,7 @@ pub const NemoChonkBackend = struct {
             self.base.io,
             ra,
             &self.pixtral_enc,
+            &self.vision_cache,
             self.model_dir,
             self.base.liveCeilingMib(),
             &self.tok,
@@ -967,14 +976,16 @@ pub const NemoChonkBackend = struct {
         req_prog: ?*progress.RequestProgress,
     ) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.GenerateResult {
         // Acquire ephemeral VramArbiter lease for Pixtral Vision BEFORE locking `engine_mu`
-        // so elastic MoE slab shrink (if ever needed) cannot deadlock on `engine_mu`.
+        // only when at least one image misses the host-RAM `vision_cache` (`#193`).
         var vis_lease: ?vram_arbiter.Lease = null;
         if (raw_images.len > 0) {
-            const est_bytes = vision.PixtralEncoder.estimateVramBytes(raw_images, .q8_tf32);
-            const room_hook = if (req_prog) |rp| rp.asRoomHook() else null;
-            const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
-            if (!lease.granted) return error.VramLimitExceeded;
-            vis_lease = lease;
+            const est_bytes = nc_vision.estimateMissingVramBytes(self.base.gpa, &self.vision_cache, raw_images);
+            if (est_bytes > 0) {
+                const room_hook = if (req_prog) |rp| rp.asRoomHook() else null;
+                const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
+                if (!lease.granted) return error.VramLimitExceeded;
+                vis_lease = lease;
+            }
         }
         defer if (vis_lease) |lease| {
             self.activeArbiter().release(lease, false, self.base.nowMs());
@@ -994,10 +1005,8 @@ pub const NemoChonkBackend = struct {
         var gen_req = gen_req_in;
         if (gen_req.cancel_flag == null) gen_req.cancel_flag = &self.base.cancel_requested;
         var eff_prompt: []const u32 = prompt_ids;
-        var expanded_owned: ?[]u32 = null;
-        defer if (expanded_owned) |buf| self.base.gpa.free(buf);
-        var embeds_owned: ?[][nemochonk.engine.dim]f32 = null;
-        defer if (embeds_owned) |buf| self.base.gpa.free(buf);
+        var prep_owned: ?nc_vision.ExpandedVision = null;
+        defer if (prep_owned) |*p| p.deinit(self.base.gpa);
         var session_combined: ?[]u32 = null;
         defer if (session_combined) |buf| self.base.gpa.free(buf);
 
@@ -1010,6 +1019,7 @@ pub const NemoChonkBackend = struct {
                 self.base.gpa,
                 self.base.io,
                 &self.pixtral_enc,
+                &self.vision_cache,
                 self.model_dir,
                 self.base.liveCeilingMib(),
                 &self.tok,
@@ -1019,11 +1029,13 @@ pub const NemoChonkBackend = struct {
                 raw_images,
                 vis_prog,
             );
-            expanded_owned = prep.expanded;
-            embeds_owned = prep.embeds;
+            prep_owned = prep;
             eff_prompt = prep.expanded;
             gen_req.vision_embeds = prep.embeds;
+            gen_req.vision_image_counts = prep.image_counts;
             gen_req.image_token_id = self.tok.image_token_id;
+            gen_req.image_break_token_id = self.tok.image_break_token_id;
+            gen_req.image_end_token_id = self.tok.image_end_token_id;
         }
 
         if (session_id) |sid| {

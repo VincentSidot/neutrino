@@ -42,6 +42,7 @@ pub const OpenOptions = struct {
 /// Hydrated Muse-Glimmer KV snapshot loaded from NVMe.
 pub const LoadedSnapshot = struct {
     tokens: []u32,
+    vision_hash: u64 = 0,
     namespace_hash: u64,
     pinned: bool,
     kv: kv_pool.KvSnapshot,
@@ -144,6 +145,11 @@ pub const DiskCache = struct {
         return self.store.containsForKey(tokens, 0, kv_key_id);
     }
 
+    /// Returns `true` if `(tokens, vision_hash)` is persisted under `kv_key_id` (`#193`).
+    pub fn containsForKeyWithVision(self: *const DiskCache, tokens: []const u32, vision_hash: u64, kv_key_id: ?[]const u8) bool {
+        return self.store.containsForKey(tokens, vision_hash, kv_key_id);
+    }
+
     /// Indexes previously locked encrypted checkpoints matching `key_id_hash` (`#160`).
     pub fn unlockKey(self: *DiskCache, key_id_hash: u64) Error!u32 {
         return self.store.unlockKey(key_id_hash);
@@ -174,13 +180,26 @@ pub const DiskCache = struct {
         kv_key_id: ?[]const u8,
         snap: *const kv_pool.KvSnapshot,
     ) Error!bool {
+        return self.saveForKeyWithVision(tokens, 0, namespace_hash, pinned, kv_key_id, snap);
+    }
+
+    /// Atomically persists a `KvSnapshot` with `vision_hash` under `kv_key_id` (`#193`).
+    pub fn saveForKeyWithVision(
+        self: *DiskCache,
+        tokens: []const u32,
+        vision_hash: u64,
+        namespace_hash: u64,
+        pinned: bool,
+        kv_key_id: ?[]const u8,
+        snap: *const kv_pool.KvSnapshot,
+    ) Error!bool {
         if (tokens.len == 0 or snap.seq_len != tokens.len) return error.Incompatible;
         if (snap.kv_mode != self.kv_mode or snap.swa_ring_cap != self.swa_ring_cap) return error.Incompatible;
 
         const slices = [_][]const u8{ snap.swa_bytes, snap.full_bytes, snap.sink_bytes };
         return self.store.save(.{
             .tokens = tokens,
-            .vision_hash = 0,
+            .vision_hash = vision_hash,
             .namespace_hash = namespace_hash,
             .pinned = pinned,
             .model_meta = encodeMeta(snap.swa_bytes.len, snap.full_bytes.len, snap.sink_bytes.len, snap.full_per_layer_bytes),
@@ -204,8 +223,19 @@ pub const DiskCache = struct {
         prompt_ids: []const u32,
         kv_key_id: ?[]const u8,
     ) Error!?LoadedSnapshot {
+        return self.findBestPrefixAndLoadWithQuery(gpa, prompt_ids, .{}, kv_key_id);
+    }
+
+    /// Finds the longest matching persisted prefix matching prefix-local vision `query` (`#193`).
+    pub fn findBestPrefixAndLoadWithQuery(
+        self: *DiskCache,
+        gpa: Allocator,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+        kv_key_id: ?[]const u8,
+    ) Error!?LoadedSnapshot {
         while (true) {
-            const idx = self.store.findBestPrefixIndexForKey(prompt_ids, 0, null, kv_key_id) orelse {
+            const idx = self.store.findBestPrefixIndexWithQuery(prompt_ids, query, kv_key_id) orelse {
                 self.store.recordMiss();
                 return null;
             };
@@ -254,6 +284,7 @@ pub const DiskCache = struct {
 
         return .{
             .tokens = tokens,
+            .vision_hash = e.vision_hash,
             .namespace_hash = e.namespace_hash,
             .pinned = e.pinned,
             .kv = .{

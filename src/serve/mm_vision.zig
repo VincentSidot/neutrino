@@ -83,6 +83,77 @@ pub const CachedVisionEmbd = struct {
     }
 };
 
+/// Bounded host-RAM LRU cache of projected vision embeddings keyed by `hashRgbImage` (`#193`).
+/// Shared across Pixtral (`NemoChonkBackend`) and Glimmer Vision (`GlimmerBackend`).
+pub const VisionEmbdCache = struct {
+    gpa: Allocator,
+    max_bytes: usize,
+    bytes: usize = 0,
+    tick: u64 = 0,
+    entries: std.ArrayList(CachedVisionEmbd) = .empty,
+
+    /// Initializes an empty cache bounded to `max_bytes` of host RAM.
+    pub fn init(gpa: Allocator, max_bytes: usize) VisionEmbdCache {
+        return .{ .gpa = gpa, .max_bytes = max_bytes };
+    }
+
+    /// Releases all cached embedding buffers.
+    pub fn deinit(self: *VisionEmbdCache) void {
+        for (self.entries.items) |entry| self.gpa.free(entry.embd);
+        self.entries.deinit(self.gpa);
+        self.bytes = 0;
+    }
+
+    /// Looks up `hash` and updates its LRU recency tick on hit.
+    pub fn lookup(self: *VisionEmbdCache, hash: u64) ?*CachedVisionEmbd {
+        for (self.entries.items) |*entry| {
+            if (entry.hash == hash) {
+                self.tick += 1;
+                entry.last_use = self.tick;
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    /// Non-mutating membership check for pre-lease miss detection.
+    pub fn contains(self: *const VisionEmbdCache, hash: u64) bool {
+        for (self.entries.items) |entry| {
+            if (entry.hash == hash) return true;
+        }
+        return false;
+    }
+
+    /// Inserts a copy of `embd` under `hash`, evicting LRU entries to stay within `max_bytes`.
+    pub fn insert(self: *VisionEmbdCache, hash: u64, nx: u32, ny: u32, embd: []const f32) void {
+        const b = embd.len * @sizeOf(f32);
+        if (b == 0 or b > self.max_bytes) return;
+        if (self.lookup(hash) != null) return;
+        while (self.bytes + b > self.max_bytes and self.entries.items.len > 0) {
+            var oldest_i: usize = 0;
+            for (self.entries.items, 0..) |entry, i| {
+                if (entry.last_use < self.entries.items[oldest_i].last_use) oldest_i = i;
+            }
+            const victim = self.entries.swapRemove(oldest_i);
+            self.bytes -= victim.byteSize();
+            self.gpa.free(victim.embd);
+        }
+        const copy = self.gpa.dupe(f32, embd) catch return;
+        self.tick += 1;
+        self.entries.append(self.gpa, .{
+            .hash = hash,
+            .nx = nx,
+            .ny = ny,
+            .embd = copy,
+            .last_use = self.tick,
+        }) catch {
+            self.gpa.free(copy);
+            return;
+        };
+        self.bytes += b;
+    }
+};
+
 /// Precomputed 3D M-RoPE coordinates, decode delta, and virtual cache keys.
 pub const MultimodalMeta = struct {
     mrope_pos: std.ArrayList([3]u32) = .empty,
@@ -449,4 +520,28 @@ test "multimodal radix cache keys separate distinct images and match identical m
     try std.testing.expectEqual(@as(usize, 192), m_same.matched_tokens);
     const m_diff = radix.matchPrefix(&seq_b, &matched);
     try std.testing.expectEqual(@as(usize, 64), m_diff.matched_tokens);
+}
+
+test "VisionEmbdCache caches by content hash and enforces bounded LRU eviction (#193)" {
+    const gpa = std.testing.allocator;
+    // Cap at 32 bytes (8 f32s) -> holds at most two 4-f32 entries.
+    var cache = VisionEmbdCache.init(gpa, 32);
+    defer cache.deinit();
+
+    const e1 = [_]f32{ 1, 2, 3, 4 };
+    const e2 = [_]f32{ 5, 6, 7, 8 };
+    const e3 = [_]f32{ 9, 10, 11, 12 };
+
+    cache.insert(101, 2, 2, &e1);
+    cache.insert(202, 2, 2, &e2);
+    try std.testing.expectEqual(@as(usize, 32), cache.bytes);
+    // Touch 101 so 202 becomes LRU victim.
+    const hit1 = cache.lookup(101) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(f32, &e1, hit1.embd);
+
+    cache.insert(303, 2, 2, &e3);
+    try std.testing.expect(cache.bytes <= 32);
+    try std.testing.expect(cache.contains(101));
+    try std.testing.expect(!cache.contains(202));
+    try std.testing.expect(cache.contains(303));
 }

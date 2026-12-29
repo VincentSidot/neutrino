@@ -16,6 +16,7 @@ const glimmer = @import("glimmer");
 const common = @import("common.zig");
 const backend_drivers = @import("backend_drivers.zig");
 const drivers = @import("glimmer_drivers.zig");
+const mm_vision = @import("mm_vision.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
@@ -86,6 +87,7 @@ pub const GlimmerBackend = struct {
     adapter: glimmer.ServeAdapter,
     mmproj_path: ?[]u8 = null,
     vision_enc: ?vision.GlimmerVisionEncoder = null,
+    vision_cache: mm_vision.VisionEmbdCache,
     force_user_toks: []u32,
     cached_breakdown: glimmer.serve_adapter.AdapterVramBreakdown = .{},
     sampling_presets: sampling_presets.PresetOverrides = .{},
@@ -162,6 +164,7 @@ pub const GlimmerBackend = struct {
             .tok = tok,
             .adapter = adapter,
             .mmproj_path = mmproj_owned,
+            .vision_cache = mm_vision.VisionEmbdCache.init(gpa, 128 << 20),
             .force_user_toks = force_user_toks,
             .sampling_presets = opts.sampling_presets,
         };
@@ -197,6 +200,7 @@ pub const GlimmerBackend = struct {
     pub fn deinit(self: *GlimmerBackend) void {
         self.base.detachArbiterHooks(false);
         self.base.context.setCurrent() catch |err| log.warn("glimmer deinit setCurrent failed: {t}", .{err});
+        self.vision_cache.deinit();
         if (self.vision_enc) |*ve| ve.deinit();
         if (self.mmproj_path) |mp| self.base.gpa.free(mp);
         self.adapter.deinit();
@@ -392,54 +396,93 @@ pub const GlimmerBackend = struct {
         var flat_embeds: ?[]f32 = null;
         defer if (flat_embeds) |fe| self.base.gpa.free(fe);
         var eff_prompt: []const u32 = req.prompt_ids;
+        var image_counts_owned: ?[]usize = null;
+        defer if (image_counts_owned) |buf| self.base.gpa.free(buf);
         var eff_gen_req = gen_req;
 
         if (req.raw_images.len > 0) {
             const mp = self.mmproj_path orelse return error.CallbackFailed;
-            const est_bytes = vision.GlimmerVisionEncoder.estimateVramBytes(req.raw_images);
-            const room_hook = if (req.progress) |rp| rp.asRoomHook() else null;
-            const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
-            if (!lease.granted) return error.OutOfMemory;
-            vis_lease = lease;
-            defer if (vis_lease) |l| {
-                self.activeArbiter().release(l, false, self.base.nowMs());
-            };
-
-            if (self.vision_enc == null) {
-                self.vision_enc = vision.GlimmerVisionEncoder.open(
-                    self.base.gpa,
-                    self.base.io,
-                    mp,
-                    self.base.liveCeilingMib() << 20,
-                ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
-            }
-            const ve = &self.vision_enc.?;
-            ve.vram_ceiling_bytes = self.base.liveCeilingMib() << 20;
-            const vis_prog: ?vision.VisionProgressHook = if (req.progress) |rp| .{
-                .ctx = rp,
-                .onProgressFn = rp.asVisionHook().onProgressFn,
-            } else null;
-            const encoded = ve.encodeBatchWithProgress(self.base.gpa, req.raw_images, self.adapter.eng.stream, null, vis_prog) catch |err| return switch (err) {
-                error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
-                else => error.CallbackFailed,
-            };
+            const Slot = struct { nx: u32 = 0, ny: u32 = 0, embd: []const f32 = &.{}, owned: bool = false };
+            const hashes = try self.base.gpa.alloc(u64, req.raw_images.len);
+            defer self.base.gpa.free(hashes);
+            const slots = try self.base.gpa.alloc(Slot, req.raw_images.len);
             defer {
-                for (encoded) |*img| img.deinit(self.base.gpa);
-                self.base.gpa.free(encoded);
+                for (slots) |s| if (s.owned) self.base.gpa.free(s.embd);
+                self.base.gpa.free(slots);
+            }
+            @memset(slots, .{});
+
+            var miss_indices: std.ArrayList(usize) = .empty;
+            defer miss_indices.deinit(self.base.gpa);
+            var miss_imgs: std.ArrayList(vision.RgbImage) = .empty;
+            defer miss_imgs.deinit(self.base.gpa);
+            for (req.raw_images, 0..) |rgb, i| {
+                const h = mm_vision.hashRgbImage(rgb);
+                hashes[i] = h;
+                if (self.vision_cache.lookup(h)) |hit| {
+                    slots[i] = .{ .nx = hit.nx, .ny = hit.ny, .embd = try self.base.gpa.dupe(f32, hit.embd), .owned = true };
+                } else {
+                    try miss_indices.append(self.base.gpa, i);
+                    try miss_imgs.append(self.base.gpa, rgb);
+                }
+            }
+
+            if (miss_imgs.items.len > 0) {
+                const est_bytes = vision.GlimmerVisionEncoder.estimateVramBytes(miss_imgs.items);
+                const room_hook = if (req.progress) |rp| rp.asRoomHook() else null;
+                const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
+                if (!lease.granted) return error.OutOfMemory;
+                vis_lease = lease;
+                defer if (vis_lease) |l| {
+                    self.activeArbiter().release(l, false, self.base.nowMs());
+                    vis_lease = null;
+                };
+
+                if (self.vision_enc == null) {
+                    self.vision_enc = vision.GlimmerVisionEncoder.open(
+                        self.base.gpa,
+                        self.base.io,
+                        mp,
+                        self.base.liveCeilingMib() << 20,
+                    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
+                }
+                const ve = &self.vision_enc.?;
+                ve.vram_ceiling_bytes = self.base.liveCeilingMib() << 20;
+                const vis_prog: ?vision.VisionProgressHook = if (req.progress) |rp| .{
+                    .ctx = rp,
+                    .onProgressFn = rp.asVisionHook().onProgressFn,
+                } else null;
+                const encoded = ve.encodeBatchWithProgress(self.base.gpa, miss_imgs.items, self.adapter.eng.stream, null, vis_prog) catch |err| return switch (err) {
+                    error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+                    else => error.CallbackFailed,
+                };
+                defer {
+                    for (encoded) |*img| img.deinit(self.base.gpa);
+                    self.base.gpa.free(encoded);
+                }
+                for (encoded, miss_indices.items) |img, dst_i| {
+                    self.vision_cache.insert(hashes[dst_i], img.nx, img.ny, img.embd);
+                    slots[dst_i] = .{ .nx = img.nx, .ny = img.ny, .embd = try self.base.gpa.dupe(f32, img.embd), .owned = true };
+                }
             }
 
             // Expand each `<|patch|>` (200_092) token to `img.nTokens()` copies & flatten embeddings.
             const patch_id = self.tok.special.patch;
+            const counts = try self.base.gpa.alloc(usize, slots.len);
+            errdefer self.base.gpa.free(counts);
             var total_img_toks: usize = 0;
-            for (encoded) |img| total_img_toks += img.nTokens();
+            for (slots, 0..) |s, i| {
+                const nt: usize = @as(usize, s.nx) * @as(usize, s.ny);
+                counts[i] = nt;
+                total_img_toks += nt;
+            }
             var exp_list: std.ArrayList(u32) = .empty;
             errdefer exp_list.deinit(self.base.gpa);
             try exp_list.ensureTotalCapacity(self.base.gpa, req.prompt_ids.len + total_img_toks);
             var img_idx: usize = 0;
             for (req.prompt_ids) |tid| {
-                if (tid == patch_id and img_idx < encoded.len) {
-                    const nt = encoded[img_idx].nTokens();
-                    try exp_list.appendNTimes(self.base.gpa, patch_id, nt);
+                if (tid == patch_id and img_idx < slots.len) {
+                    try exp_list.appendNTimes(self.base.gpa, patch_id, counts[img_idx]);
                     img_idx += 1;
                 } else {
                     try exp_list.append(self.base.gpa, tid);
@@ -451,14 +494,16 @@ pub const GlimmerBackend = struct {
             const d_h: usize = self.adapter.eng.cfg.hidden_size;
             const fe = try self.base.gpa.alloc(f32, total_img_toks * d_h);
             var cur: usize = 0;
-            for (encoded) |img| {
-                const n_f = img.nTokens() * d_h;
-                @memcpy(fe[cur .. cur + n_f], img.embd[0..n_f]);
+            for (slots, counts) |s, nt| {
+                const n_f = nt * d_h;
+                @memcpy(fe[cur .. cur + n_f], s.embd[0..n_f]);
                 cur += n_f;
             }
             flat_embeds = fe;
+            image_counts_owned = counts;
             eff_prompt = expanded_prompt.?;
             eff_gen_req.image_embeds = fe;
+            eff_gen_req.image_token_counts = counts;
             eff_gen_req.image_token_id = patch_id;
         }
 

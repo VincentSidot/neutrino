@@ -916,11 +916,37 @@ pub fn mtpStepBatch(
     return dr.token;
 }
 
+/// Same as `mtpStepBatch`, overriding slot 0's token embedding with `emb0_override`
+/// when `tokens[0]` is a multimodal `[IMG]` placeholder (`#193`).
+pub fn mtpStepBatchWithEmbed(
+    eng: *NemoChonkEngine,
+    tokens: []const u32,
+    emb0_override: ?*const [dim]f32,
+    d_h_in: DevicePtr,
+    mtp_pos0: u32,
+    predict_last: bool,
+) engine_mod.Error!u32 {
+    const dr = try mtpStepBatchImpl(eng, tokens, emb0_override, d_h_in, mtp_pos0, predict_last, false);
+    return dr.token;
+}
+
 /// Same as `mtpStepBatch`, also returning the exact global `margin = top1 - top2`
 /// logit confidence gap for adaptive MTP depth (`K in {1, 2, 3}`).
 pub fn mtpStepBatchWithMargin(
     eng: *NemoChonkEngine,
     tokens: []const u32,
+    d_h_in: DevicePtr,
+    mtp_pos0: u32,
+    predict_last: bool,
+    record_prefill_hist: bool,
+) engine_mod.Error!DraftResult {
+    return mtpStepBatchImpl(eng, tokens, null, d_h_in, mtp_pos0, predict_last, record_prefill_hist);
+}
+
+fn mtpStepBatchImpl(
+    eng: *NemoChonkEngine,
+    tokens: []const u32,
+    emb0_override: ?*const [dim]f32,
     d_h_in: DevicePtr,
     mtp_pos0: u32,
     predict_last: bool,
@@ -935,12 +961,16 @@ pub fn mtpStepBatchWithMargin(
     const w_u32: u32 = @intCast(n_tok);
     const mtp = eng.ckpt.mtp;
 
-    // 1. Lookup embeddings from mmap -> upload to `d_mtp_emb`
+    // 1. Lookup embeddings from mmap (or multimodal override on slot 0) -> upload to `d_mtp_emb`
     const emb_base: usize = 256 * 1024;
     for (tokens, 0..) |tid, t| {
-        var emb: [dim]f32 = undefined;
-        eng.ckpt.lookupEmbedF32(tid, &emb);
-        @memcpy(eng.host_xfer[emb_base + t * dim * 4 ..][0 .. dim * 4], std.mem.sliceAsBytes(&emb));
+        if (t == 0 and emb0_override != null) {
+            @memcpy(eng.host_xfer[emb_base .. emb_base + dim * 4], std.mem.sliceAsBytes(emb0_override.?));
+        } else {
+            var emb: [dim]f32 = undefined;
+            eng.ckpt.lookupEmbedF32(tid, &emb);
+            @memcpy(eng.host_xfer[emb_base + t * dim * 4 ..][0 .. dim * 4], std.mem.sliceAsBytes(&emb));
+        }
     }
     try cuda.memory.copyHtoDAsync(eng.d_mtp_emb, eng.host_xfer[emb_base..][0 .. n_tok * dim * 4], eng.stream);
 

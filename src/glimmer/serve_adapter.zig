@@ -88,6 +88,8 @@ pub const GenerateRequest = struct {
     adaptive_draft_width: bool = true,
     /// Optional flattened `[n_img_tokens * hidden_size]` FP32 normalized visual embeddings (`#154`).
     image_embeds: ?[]const f32 = null,
+    /// Per-image `<|patch|>` token counts matching `image_embeds` for prefix-local vision hashing (`#193`).
+    image_token_counts: []const usize = &.{},
     /// Placeholder token ID replaced with `image_embeds` (`200_092` = `<|patch|>`).
     image_token_id: u32 = 200_092,
     /// Optional live progress hook forwarded into `MetricsStore`.
@@ -212,6 +214,11 @@ pub const ServeAdapter = struct {
     dflash: ?DFlashBridge = null,
     disk_cache: ?*disk_cache_mod.DiskCache = null,
     cached_tokens: std.ArrayList(u32) = .empty,
+    /// Vision hash of all images held in `cached_tokens` (`0` = text-only, `#193`).
+    cached_vision_hash: u64 = 0,
+    /// Cumulative image boundaries held in `cached_tokens` for safe live rollback (`#193`).
+    cached_boundaries: std.ArrayList(l3_cache.ImageBoundary) = .empty,
+    cached_image_token_id: u32 = 200_092,
     /// Lazily allocated `[vocab_size]f32` staging buffer for host sampling / Leviathan verify / entropy.
     host_logits: ?[]f32 = null,
 
@@ -251,6 +258,7 @@ pub const ServeAdapter = struct {
             self.host_logits = null;
         }
         self.cached_tokens.deinit(self.gpa);
+        self.cached_boundaries.deinit(self.gpa);
         if (self.dflash) |*df| df.deinit();
         self.eng.deinit();
         self.* = undefined;
@@ -282,6 +290,8 @@ pub const ServeAdapter = struct {
     /// dynamically grown Full-KV VRAM back down to `initial_kv_cap`.
     pub fn resetCache(self: *ServeAdapter) void {
         self.cached_tokens.clearRetainingCapacity();
+        self.cached_vision_hash = 0;
+        self.cached_boundaries.clearRetainingCapacity();
         self.eng.reset();
         self.eng.reclaimKvToInitial() catch |err| {
             std.log.scoped(.glimmer).warn("reclaimKvToInitial failed: {t}", .{err});
@@ -296,9 +306,23 @@ pub const ServeAdapter = struct {
 
     /// Restores a host-RAM KV snapshot and its matching cached token prefix into GPU VRAM.
     pub fn restoreKvSnapshot(self: *ServeAdapter, snap: *const engine_mod.KvSnapshot, tokens: []const u32) Error!void {
+        return self.restoreKvSnapshotWithVision(snap, tokens, 0, &.{});
+    }
+
+    /// Restores a host-RAM KV snapshot along with its prefix vision hash & boundaries (`#193`).
+    pub fn restoreKvSnapshotWithVision(
+        self: *ServeAdapter,
+        snap: *const engine_mod.KvSnapshot,
+        tokens: []const u32,
+        vision_hash: u64,
+        boundaries: []const l3_cache.ImageBoundary,
+    ) Error!void {
         try self.eng.restoreKvSnapshot(snap);
         self.cached_tokens.clearRetainingCapacity();
         try self.cached_tokens.appendSlice(self.gpa, tokens);
+        self.cached_vision_hash = vision_hash;
+        self.cached_boundaries.clearRetainingCapacity();
+        try self.cached_boundaries.appendSlice(self.gpa, boundaries);
         if (self.dflash) |*df| df.reset();
     }
 
@@ -338,13 +362,32 @@ pub const ServeAdapter = struct {
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const use_df = (self.dflash != null) and req.use_dflash;
 
-        // 1. Prefix KV reuse (keeping at least 1 trailing prompt token for fresh step-0 logits).
-        //    Disable prefix reuse when visual embeddings are attached so fresh image features are never stale.
+        const row_bytes: usize = @as(usize, self.eng.cfg.hidden_size) * @sizeOf(f32);
+        const req_bounds = if (req.image_embeds) |em|
+            try l3_cache.vision_prefix.buildBoundariesFromBytes(self.gpa, std.mem.sliceAsBytes(em), row_bytes, req.image_token_counts)
+        else
+            &[_]l3_cache.ImageBoundary{};
+        defer if (req_bounds.len > 0) self.gpa.free(req_bounds);
+        const req_vis_query: l3_cache.VisionPrefixQuery = .{
+            .image_token_id = req.image_token_id,
+            .boundaries = req_bounds,
+        };
+        const live_vis_query: l3_cache.VisionPrefixQuery = .{
+            .image_token_id = self.cached_image_token_id,
+            .boundaries = self.cached_boundaries.items,
+            .legacy_exact_hash = if (self.cached_boundaries.items.len == 0) self.cached_vision_hash else 0,
+        };
+
+        // 1. Prefix KV reuse (prefix-local vision hashes + safe boundary rollback, `#193`).
         var prefix_len: u32 = 0;
         var restored_from_l3 = false;
-        if (req.image_embeds == null and self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
-            const raw_lcp = commonPrefixLen(self.cached_tokens.items, prompt_tokens);
-            const cand: u32 = @min(raw_lcp, @as(u32, @intCast(prompt_tokens.len - 1)));
+        if (self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
+            const cand: u32 = @intCast(l3_cache.vision_prefix.longestValidRollbackPrefix(
+                self.cached_tokens.items,
+                live_vis_query,
+                prompt_tokens,
+                req_vis_query,
+            ));
             const target_ok = self.eng.isPrefixIntact(cand);
             const df_ok = if (use_df) self.dflash.?.isPrefixIntact(cand) else true;
             if (cand > 0 and target_ok and df_ok) {
@@ -352,18 +395,23 @@ pub const ServeAdapter = struct {
             }
         }
 
-        // Check L3 NVMe checkpoint store if a strictly longer prefix is persisted on disk (`#161`, `#160`).
-        if (!req.no_disk_cache and req.image_embeds == null and prompt_tokens.len > 1) {
+        // Check L3 NVMe checkpoint store if a strictly longer prefix is persisted on disk (`#161`, `#160`, `#193`).
+        if (!req.no_disk_cache and prompt_tokens.len > 1) {
             if (self.disk_cache) |dc| {
-                if (dc.store.findBestPrefixIndexForKey(prompt_tokens, 0, null, req.kv_key_id)) |l3_idx| {
+                if (dc.store.findBestPrefixIndexWithQuery(prompt_tokens, req_vis_query, req.kv_key_id)) |l3_idx| {
                     if (dc.store.entries.items[l3_idx].tokens.len > prefix_len) {
                         const l3_toks: u32 = @intCast(dc.store.entries.items[l3_idx].tokens.len);
                         if (req.progress) |p| p.onRestore(0, l3_toks);
-                        if (dc.findBestPrefixAndLoadForKey(self.gpa, prompt_tokens, req.kv_key_id)) |maybe_snap| {
+                        if (dc.findBestPrefixAndLoadWithQuery(self.gpa, prompt_tokens, req_vis_query, req.kv_key_id)) |maybe_snap| {
                             if (maybe_snap) |loaded_val| {
                                 var loaded = loaded_val;
                                 defer loaded.deinit(self.gpa);
-                                if (self.restoreKvSnapshot(&loaded.kv, loaded.tokens)) {
+                                const k_loaded = req_vis_query.countPrefixImageTokens(prompt_tokens, loaded.tokens.len) orelse 0;
+                                var loaded_b_count: usize = 0;
+                                for (req_bounds) |b| {
+                                    if (b.image_tokens <= k_loaded) loaded_b_count += 1 else break;
+                                }
+                                if (self.restoreKvSnapshotWithVision(&loaded.kv, loaded.tokens, loaded.vision_hash, req_bounds[0..loaded_b_count])) {
                                     prefix_len = @intCast(loaded.tokens.len);
                                     restored_from_l3 = true;
                                     if (req.progress) |p| p.onRestore(prefix_len, prefix_len);
@@ -391,20 +439,20 @@ pub const ServeAdapter = struct {
             }
         }
 
-        const persist_l3 = !req.no_disk_cache and !req.cache_ephemeral and req.image_embeds == null and self.disk_cache != null;
+        const persist_l3 = !req.no_disk_cache and !req.cache_ephemeral and self.disk_cache != null;
         defer if (persist_l3) {
             if (self.disk_cache) |dc| {
                 const toks = self.cached_tokens.items;
                 var kres = dc.store.resolveKey(req.kv_key_id);
                 defer kres.wipe();
                 const key_ok = (kres != .skip_missing_key and kres != .skip_require_key);
-                if (key_ok and toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.containsForKey(toks, req.kv_key_id)) {
+                if (key_ok and toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.containsForKeyWithVision(toks, self.cached_vision_hash, req.kv_key_id)) {
                     const save_n: u32 = @intCast(toks.len);
                     if (req.progress) |p| p.onSave(0, save_n);
                     if (self.saveKvSnapshot(self.gpa)) |snap_val| {
                         var snap = snap_val;
                         defer snap.deinit(self.gpa);
-                        _ = dc.saveForKey(toks, req.cache_namespace_hash, req.cache_pinned, req.kv_key_id, &snap) catch |err| {
+                        _ = dc.saveForKeyWithVision(toks, self.cached_vision_hash, req.cache_namespace_hash, req.cache_pinned, req.kv_key_id, &snap) catch |err| {
                             std.log.scoped(.glimmer).warn("Glimmer L3 save failed ({d} tok): {t}", .{ toks.len, err });
                         };
                         if (req.progress) |p| p.onSave(save_n, save_n);
@@ -422,7 +470,7 @@ pub const ServeAdapter = struct {
         // 2. Chunked delta prefill (+ full-context tap ingestion for DFlash-2 + optional visual embeddings).
         var prefill_last: engine_mod.DecodeResult = undefined;
         var cursor: u32 = 0;
-        var img_cursor: usize = 0;
+        var img_cursor: usize = if (prefix_len > 0) (req_vis_query.countPrefixImageTokens(prompt_tokens, prefix_len) orelse 0) else 0;
         const ext_opt: ?engine_mod.ExtEmbeds = if (req.image_embeds) |em| .{
             .image_token_id = req.image_token_id,
             .embeds = em,
@@ -451,6 +499,10 @@ pub const ServeAdapter = struct {
             if (req.progress) |p| p.onPrefillChunk(cursor, total_new);
             if (maybe_res) |r| prefill_last = r;
         }
+        self.cached_vision_hash = req_vis_query.fullHash();
+        self.cached_image_token_id = req.image_token_id;
+        self.cached_boundaries.clearRetainingCapacity();
+        try self.cached_boundaries.appendSlice(self.gpa, req_bounds);
 
         const t_prefill_done = std.Io.Clock.awake.now(self.io).nanoseconds;
         const ttft_ms = @as(f64, @floatFromInt(t_prefill_done - t_start)) / 1.0e6;

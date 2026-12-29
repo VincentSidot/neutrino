@@ -84,8 +84,13 @@ pub const GenerateRequest = struct {
     sampler: ?SampleHook = null,
     /// Optional projected Pixtral visual embeddings `[N_img][3072]` F32 (`#128`).
     vision_embeds: ?[]const [dim]f32 = null,
+    /// Per-image `[IMG]` token counts matching `vision_embeds` for prefix-local vision hashing (`#193`).
+    vision_image_counts: []const usize = &.{},
     /// Placeholder token ID replaced by `vision_embeds` (`10` = `[IMG]` in Tekken v15).
     image_token_id: u32 = 10,
+    /// Optional Tekken `[IMG_BREAK]` (`12`) and `[IMG_END]` (`13`) control IDs (`#193`).
+    image_break_token_id: ?u32 = 12,
+    image_end_token_id: ?u32 = 13,
     /// Optional cooperative cancellation flag polled between prefill chunks & decode steps (`POST /v1/cancel`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// Optional mid-generation thinking token cap (`#130`; forces `think_close_id` cleanly).
@@ -552,19 +557,36 @@ pub const ServeAdapter = struct {
         if (self.dflash) |df| df.onBranchSwitch();
     }
 
+    fn buildVisQuery(
+        self: *ServeAdapter,
+        vis_opt: ?[]const [dim]f32,
+        image_counts: []const usize,
+        img_id: u32,
+        brk_id: ?u32,
+        end_id: ?u32,
+    ) Allocator.Error!struct { q: l3_cache.VisionPrefixQuery, bounds: []const l3_cache.ImageBoundary } {
+        const bounds = if (vis_opt) |ve|
+            try l3_cache.vision_prefix.buildBoundariesFromBytes(self.gpa, std.mem.sliceAsBytes(ve), @sizeOf([dim]f32), image_counts)
+        else
+            &[_]l3_cache.ImageBoundary{};
+        return .{
+            .q = .{ .image_token_id = img_id, .image_break_token_id = brk_id, .image_end_token_id = end_id, .boundaries = bounds },
+            .bounds = bounds,
+        };
+    }
+
+    fn makeVisOverride(vis_opt: ?[]const [dim]f32, img_id: u32) ?prefill_mod.VisionOverride {
+        const ve = vis_opt orelse return null;
+        return if (ve.len > 0) .{ .embeds = ve, .image_token_id = img_id } else null;
+    }
+
     fn hashVisionEmbeds(vis_opt: ?[]const [dim]f32) u64 {
         const vis = vis_opt orelse return 0;
-        if (vis.len == 0) return 0;
-        const h = std.hash.Wyhash.hash(0x5049_5854_5241_4c31, std.mem.sliceAsBytes(vis));
-        return if (h == 0) 1 else h;
+        return l3_cache.vision_prefix.hashEmbedBytes(std.mem.sliceAsBytes(vis));
     }
 
     fn firstDiffPos(a: []const u32, b: []const u32) usize {
-        const n = @min(a.len, b.len);
-        for (0..n) |i| {
-            if (a[i] != b[i]) return i;
-        }
-        return n;
+        return l3_cache.longestCommonPrefix(a, b);
     }
 
     /// Creates a new explicit persistent `/v1/sessions` snapshot by prefilling `prompt_ids`
@@ -591,11 +613,10 @@ pub const ServeAdapter = struct {
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
         const use_mtp = self.mtp_depth > 0;
-        const req_vis_hash = hashVisionEmbeds(vision_embeds);
-        const vis_override: ?prefill_mod.VisionOverride = if (vision_embeds) |ve|
-            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = image_token_id } else null)
-        else
-            null;
+        const vq = try self.buildVisQuery(vision_embeds, &.{}, image_token_id, 12, 13);
+        defer if (vq.bounds.len > 0) self.gpa.free(vq.bounds);
+        const req_vis_hash = vq.q.fullHash();
+        const vis_override = makeVisOverride(vision_embeds, image_token_id);
 
         self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
         self.eng.cfg.max_promote_per_token = 280;
@@ -605,18 +626,7 @@ pub const ServeAdapter = struct {
             req_vis_hash == self.cached_vision_hash and
             std.mem.eql(u32, self.cached_tokens.items, prompt_ids);
         if (!exact_live) {
-            const prepared = try self.preparePrefixAndPrefill(
-                prompt_ids,
-                req_vis_hash,
-                vis_override,
-                image_token_id,
-                use_mtp,
-                false,
-                null,
-                null,
-                no_disk_cache,
-                kv_key_id,
-            );
+            const prepared = try self.preparePrefixAndPrefill(prompt_ids, vq.q, vis_override, image_token_id, use_mtp, false, null, null, no_disk_cache, kv_key_id);
             if (prepared.cancelled) return error.CallbackFailed;
             if (use_mtp) try self.saveTargetH(0);
         }
@@ -815,7 +825,7 @@ pub const ServeAdapter = struct {
     fn preparePrefixAndPrefill(
         self: *ServeAdapter,
         prompt_ids: []const u32,
-        req_vis_hash: u64,
+        vis_query: l3_cache.VisionPrefixQuery,
         vis_override: ?prefill_mod.VisionOverride,
         image_token_id: u32,
         use_mtp: bool,
@@ -825,38 +835,36 @@ pub const ServeAdapter = struct {
         no_disk_cache: bool,
         kv_key_id: ?[]const u8,
     ) Error!PrefillPrepResult {
+        const req_vis_hash = vis_query.fullHash();
         const live_len = self.cached_tokens.items.len;
-        const live_hit = live_len > 0 and
-            req_vis_hash == self.cached_vision_hash and
-            prompt_ids.len > live_len and
-            std.mem.eql(u32, prompt_ids[0..live_len], self.cached_tokens.items) and
-            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[live_len..], image_token_id) == null);
+        const live_hit = vis_query.matchesEntry(prompt_ids, self.cached_tokens.items, self.cached_vision_hash);
 
         const ckpt_len = self.prompt_ckpt_tokens.items.len;
         const ckpt_hit = !live_hit and self.has_prompt_ckpt and
-            req_vis_hash == self.ckpt_vision_hash and
-            ckpt_len > 0 and
-            prompt_ids.len > ckpt_len and
-            std.mem.eql(u32, prompt_ids[0..ckpt_len], self.prompt_ckpt_tokens.items) and
-            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[ckpt_len..], image_token_id) == null);
+            vis_query.matchesEntry(prompt_ids, self.prompt_ckpt_tokens.items, self.ckpt_vision_hash);
 
-        // Search multi-branch `SessionStore` (L2 RAM) or L3 NVMe `DiskCache` (`#129`, `#132`).
-        var store_match_id: ?u64 = if (!live_hit) blk: {
-            if (self.store.findBestPrefix(prompt_ids, req_vis_hash, image_token_id)) |best| {
-                if (!ckpt_hit or best.tokens.len > ckpt_len) {
-                    break :blk best.id;
-                }
+        // Search multi-branch `SessionStore` (L2 RAM) or L3 NVMe `DiskCache` (`#129`, `#132`, `#193`).
+        const cur_ram_len: usize = if (live_hit) live_len else if (ckpt_hit) ckpt_len else 0;
+        var store_match_id: ?u64 = blk: {
+            if (self.store.findBestPrefixWithQuery(prompt_ids, vis_query)) |best| {
+                if (best.tokens.len > cur_ram_len) break :blk best.id;
             }
             break :blk null;
-        } else null;
+        };
+        const best_ram_len: usize = if (store_match_id) |sid| blk: {
+            for (self.store.entries.items) |*e| if (e.id == sid) break :blk e.tokens.len;
+            break :blk cur_ram_len;
+        } else cur_ram_len;
         var archived_for_disk = false;
-        if (!no_disk_cache and !live_hit and !ckpt_hit and store_match_id == null) {
-            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexForKey(prompt_ids, req_vis_hash, image_token_id, kv_key_id)) |l3_idx| {
+        if (!no_disk_cache) {
+            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexWithQuery(prompt_ids, vis_query, kv_key_id)) |l3_idx| {
                 const l3_toks: u32 = @intCast(dc.store.entries.items[l3_idx].tokens.len);
-                if (progress) |p| p.onRestore(0, l3_toks);
-                try self.archiveLiveBranch();
-                archived_for_disk = true;
-                store_match_id = try dc.promoteIntoStoreForKey(&self.store, prompt_ids, req_vis_hash, image_token_id, kv_key_id);
+                if (l3_toks > best_ram_len) {
+                    if (progress) |p| p.onRestore(0, l3_toks);
+                    try self.archiveLiveBranch();
+                    archived_for_disk = true;
+                    store_match_id = try dc.promoteIntoStoreWithQuery(&self.store, prompt_ids, vis_query, kv_key_id);
+                }
             };
         }
 
@@ -866,7 +874,6 @@ pub const ServeAdapter = struct {
         if (live_hit or ckpt_hit or store_match_id != null) {
             if (store_match_id) |hit_id| {
                 if (!archived_for_disk) try self.archiveLiveBranch();
-                // Re-lookup by ID after potential array growth during archiving.
                 const hit_entry = blk: {
                     for (self.store.entries.items) |*e| {
                         if (e.id == hit_id) break :blk e;
@@ -880,9 +887,7 @@ pub const ServeAdapter = struct {
                 if (progress) |p| p.onRestore(@intCast(cached_len), @intCast(cached_len));
             } else if (ckpt_hit) {
                 if (progress) |p| p.onRestore(0, @intCast(ckpt_len));
-                if (live_len > ckpt_len) {
-                    try self.archiveLiveBranch();
-                }
+                if (live_len > ckpt_len) try self.archiveLiveBranch();
                 try self.restorePromptCheckpoint();
                 cached_len = ckpt_len;
                 if (self.dflash) |df| df.onPromptCkptRestore(@intCast(ckpt_len));
@@ -892,17 +897,27 @@ pub const ServeAdapter = struct {
                 if (self.dflash) |df| df.onLivePrefixHit(@intCast(live_len));
             }
 
+            const k_prefix = vis_query.countPrefixImageTokens(prompt_ids, cached_len) orelse 0;
+            const suffix_vis: ?prefill_mod.VisionOverride = if (vis_override) |vo|
+                (if (k_prefix < vo.embeds.len) .{ .embeds = vo.embeds[k_prefix..], .image_token_id = vo.image_token_id } else null)
+            else
+                null;
             const suffix = prompt_ids[cached_len..];
             if (progress) |p| p.onPrefillStartFn(p.ctx, @intCast(suffix.len), @intCast(cached_len));
             if (use_mtp and self.has_last_target_h) {
                 @memcpy(self.eng.host_xfer[0 .. dim * 4], std.mem.sliceAsBytes(&self.last_target_h));
                 try cuda.memory.copyHtoDAsync(self.eng.d_target_h, self.eng.host_xfer[0 .. dim * 4], self.eng.stream);
-                _ = try mtp_mod.mtpStepBatch(&self.eng, &.{suffix[0]}, self.eng.d_target_h, @intCast(cached_len - 1), false);
+                const emb0_ov: ?*const [dim]f32 = if (suffix[0] == image_token_id)
+                    (if (suffix_vis) |sv| (if (sv.embeds.len > 0) &sv.embeds[0] else null) else null)
+                else
+                    null;
+                _ = try mtp_mod.mtpStepBatchWithEmbed(&self.eng, &.{suffix[0]}, emb0_ov, self.eng.d_target_h, @intCast(cached_len - 1), false);
             }
             pstats = try prefill_mod.prefillBatched(&self.eng, suffix, @intCast(cached_len), .{
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
                 .compute_last_logits = compute_last_logits,
+                .vision = suffix_vis,
                 .cancel_flag = cancel_flag,
                 .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
                 .on_chunk_ctx = if (progress) |p| p.ctx else null,
@@ -910,9 +925,11 @@ pub const ServeAdapter = struct {
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
+                self.cached_vision_hash = 0;
                 self.has_last_target_h = false;
                 return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = true };
             }
+            self.cached_vision_hash = req_vis_hash;
             try self.cached_tokens.appendSlice(self.gpa, suffix);
         } else {
             if (live_len > 0 or (self.has_prompt_ckpt and ckpt_len > 0)) {
@@ -1003,27 +1020,14 @@ pub const ServeAdapter = struct {
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const use_mtp = self.mtp_depth > 0;
         const use_stochastic = !req.is_greedy and req.sampler != null;
-        const req_vis_hash = hashVisionEmbeds(req.vision_embeds);
-        const vis_override: ?prefill_mod.VisionOverride = if (req.vision_embeds) |ve|
-            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = req.image_token_id } else null)
-        else
-            null;
+        const vq = try self.buildVisQuery(req.vision_embeds, req.vision_image_counts, req.image_token_id, req.image_break_token_id, req.image_end_token_id);
+        defer if (vq.bounds.len > 0) self.gpa.free(vq.bounds);
+        const vis_override = makeVisOverride(req.vision_embeds, req.image_token_id);
 
         self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
         self.eng.cfg.max_promote_per_token = 280;
 
-        const prep = try self.preparePrefixAndPrefill(
-            prompt_ids,
-            req_vis_hash,
-            vis_override,
-            req.image_token_id,
-            use_mtp,
-            true,
-            req.cancel_flag,
-            req.progress,
-            req.no_disk_cache,
-            req.kv_key_id,
-        );
+        const prep = try self.preparePrefixAndPrefill(prompt_ids, vq.q, vis_override, req.image_token_id, use_mtp, true, req.cancel_flag, req.progress, req.no_disk_cache, req.kv_key_id);
         if (prep.cancelled) {
             return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(prep.cached_len) };
         }

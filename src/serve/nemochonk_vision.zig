@@ -58,8 +58,25 @@ pub fn encodeAndExpandImages(
     prompt_ids: []const u32,
     raw_images: []const vision.RgbImage,
 ) nemochonk.serve_adapter.Error!ExpandedVision {
+    return encodeAndExpandImagesWithProgress(gpa, io, enc_slot, model_dir, vram_ceiling_mib, tok, max_ctx, stream, prompt_ids, raw_images, null);
+}
+
+/// Like `encodeAndExpandImages`, forwarding per-image progress into `on_progress` (`#188`).
+pub fn encodeAndExpandImagesWithProgress(
+    gpa: Allocator,
+    io: std.Io,
+    enc_slot: *?vision.PixtralEncoder,
+    model_dir: []const u8,
+    vram_ceiling_mib: u64,
+    tok: *const TekkenTokenizer,
+    max_ctx: u32,
+    stream: ?cuda.Stream,
+    prompt_ids: []const u32,
+    raw_images: []const vision.RgbImage,
+    on_progress: ?vision.VisionProgressHook,
+) nemochonk.serve_adapter.Error!ExpandedVision {
     const pe = try ensureEncoder(gpa, io, enc_slot, model_dir, vram_ceiling_mib);
-    const encoded = pe.encodeBatch(gpa, raw_images, stream, null) catch |err| switch (err) {
+    const encoded = pe.encodeBatchWithProgress(gpa, raw_images, stream, null, on_progress) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.VramLimitExceeded => return error.VramLimitExceeded,
         else => return error.CallbackFailed,

@@ -18,6 +18,8 @@ const rag_http = @import("rag_http.zig");
 const guard_http = @import("guard_http.zig");
 const page_cache = @import("page_cache.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
+const mm_vision = @import("mm_vision.zig");
 const sampling_presets = @import("sampling_presets.zig");
 
 const Allocator = std.mem.Allocator;
@@ -99,6 +101,7 @@ pub const TelemetrySnapshot = struct {
 const Channel = struct {
     const inline_cap: usize = 16 * 1024;
     const frame_hdr_len: usize = 5;
+    const prog_ring_cap: usize = 8;
 
     ref_count: std.atomic.Value(u32) = .init(2),
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -107,6 +110,9 @@ const Channel = struct {
     inline_buf: [inline_cap]u8 = undefined,
     inline_len: usize = 0,
     overflow: std.ArrayList(u8) = .empty,
+    /// Coalescing per-request progress mailbox drained on the HTTP worker thread (`#188`).
+    prog_ring: [prog_ring_cap]progress.Snapshot = undefined,
+    prog_len: usize = 0,
     done: bool = false,
     err: ?session.Error = null,
     stats: session.GenerateStats = .{},
@@ -119,7 +125,24 @@ const Channel = struct {
     }
 
     fn hasData(self: *const Channel) bool {
-        return self.inline_len > 0 or self.overflow.items.len > 0;
+        return self.inline_len > 0 or self.overflow.items.len > 0 or self.prog_len > 0;
+    }
+
+    /// Non-blocking latest-wins progress enqueue called from the GPU scheduler thread (`#188`).
+    /// Coalesces consecutive updates within the same stage so a stalled client never grows memory.
+    fn pushProgress(self: *Channel, io: std.Io, snap: progress.Snapshot) void {
+        if (self.cancelled.load(.acquire)) return;
+        self.mu.lockUncancelable(io);
+        if (self.prog_len > 0 and self.prog_ring[self.prog_len - 1].stage == snap.stage) {
+            self.prog_ring[self.prog_len - 1] = snap;
+        } else if (self.prog_len < prog_ring_cap) {
+            self.prog_ring[self.prog_len] = snap;
+            self.prog_len += 1;
+        } else {
+            self.prog_ring[prog_ring_cap - 1] = snap;
+        }
+        self.cond.signal(io);
+        self.mu.unlock(io);
     }
 
     fn pushDelta(self: *Channel, gpa: Allocator, io: std.Io, kind: session.DeltaKind, text: []const u8) session.Error!void {
@@ -184,6 +207,7 @@ const Submission = struct {
     owned_kv_key_id: ?[]u8 = null,
     raw_images: []vision.RgbImage = &.{},
     session_id: ?scheduler.SessionId = null,
+    progress: ?*progress.RequestProgress = null,
 
     fn freeOwned(self: *Submission, gpa: Allocator) void {
         gpa.free(self.prompt_ids);
@@ -571,9 +595,42 @@ pub const MultiClientHub = struct {
         session_id: ?scheduler.SessionId,
         raw_images: []vision.RgbImage,
     ) session.Error!session.GenerateStats {
+        return self.generateWithProgress(prompt_ids, opts, sink, session_id, raw_images, null);
+    }
+
+    /// Like `generate`, forwarding per-request lifecycle stages through `Channel`'s
+    /// coalescing mailbox so the GPU thread never touches any client socket (`#188`).
+    pub fn generateWithProgress(
+        self: *MultiClientHub,
+        prompt_ids: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+        session_id: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
+        req_prog: ?*progress.RequestProgress,
+    ) session.Error!session.GenerateStats {
         const ch = self.gpa.create(Channel) catch return error.OutOfMemory;
         ch.* = .{};
         defer ch.release(self.gpa);
+
+        // Route GPU-thread progress notifications through `ch.prog_ring` and drain on this HTTP worker thread.
+        const ChannelRelay = struct {
+            ch: *Channel,
+            io: std.Io,
+            fn onProgress(raw: *anyopaque, snap: progress.Snapshot) void {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                r.ch.pushProgress(r.io, snap);
+            }
+        };
+        var ch_relay: ChannelRelay = .{ .ch = ch, .io = self.io };
+        const orig_prog_sink: ?progress.Sink = if (req_prog) |rp| blk: {
+            rp.sink_mu.lockUncancelable(self.io);
+            const s = rp.sink;
+            rp.sink = if (s != null) .{ .ctx = &ch_relay, .onProgressFn = ChannelRelay.onProgress } else null;
+            rp.sink_mu.unlock(self.io);
+            break :blk s;
+        } else null;
+        defer if (req_prog) |rp| rp.setSink(orig_prog_sink);
 
         const prompt_copy = self.gpa.dupe(u32, prompt_ids) catch {
             ch.release(self.gpa);
@@ -664,6 +721,7 @@ pub const MultiClientHub = struct {
             .owned_kv_key_id = owned_kv_key_id,
             .raw_images = owned_imgs,
             .session_id = session_id,
+            .progress = req_prog,
         }) catch {
             self.mu.unlock(self.io);
             if (owned_kv_key_id) |kid| self.gpa.free(kid);
@@ -681,10 +739,11 @@ pub const MultiClientHub = struct {
         self.cond.signal(self.io);
         self.mu.unlock(self.io);
 
-        // Stream deltas to the HTTP client as soon as each GPU step emits them (0 allocs/token, #92).
+        // Stream deltas and coalesced progress updates to the HTTP client on this worker thread (0 allocs/token, #92, #188).
         var local_inline: [Channel.inline_cap]u8 = undefined;
         var local_overflow: std.ArrayList(u8) = .empty;
         defer local_overflow.deinit(self.gpa);
+        var local_progs: [Channel.prog_ring_cap]progress.Snapshot = undefined;
 
         while (true) {
             ch.mu.lockUncancelable(self.io);
@@ -694,6 +753,11 @@ pub const MultiClientHub = struct {
             const is_done = ch.done;
             const final_err = ch.err;
             const final_stats = ch.stats;
+            const prog_n = ch.prog_len;
+            if (prog_n > 0) {
+                @memcpy(local_progs[0..prog_n], ch.prog_ring[0..prog_n]);
+                ch.prog_len = 0;
+            }
             const inline_n = ch.inline_len;
             if (inline_n > 0) {
                 @memcpy(local_inline[0..inline_n], ch.inline_buf[0..inline_n]);
@@ -707,6 +771,9 @@ pub const MultiClientHub = struct {
             }
             ch.mu.unlock(self.io);
 
+            if (orig_prog_sink) |ps| {
+                for (local_progs[0..prog_n]) |snap| ps.emit(snap);
+            }
             if (inline_n > 0) {
                 Channel.emitFramedBatch(local_inline[0..inline_n], sink) catch |err| {
                     ch.cancelled.store(true, .release);
@@ -880,7 +947,7 @@ pub const MultiClientHub = struct {
                 var final_prompt: []const u32 = sub.prompt_ids;
                 var spliced_mm: ?scheduler.MultimodalPrompt = null;
                 if (sub.raw_images.len > 0) {
-                    const enc_res = self.sched.encodeAndSpliceImages(sub.prompt_ids, sub.raw_images);
+                    const enc_res = mm_vision.encodeAndSpliceImagesWithProgress(self.sched, sub.prompt_ids, sub.raw_images, sub.progress);
                     for (sub.raw_images) |*img| img.deinit(self.gpa);
                     self.gpa.free(sub.raw_images);
                     sub.raw_images = &.{};
@@ -925,6 +992,9 @@ pub const MultiClientHub = struct {
                 };
                 if (spliced_mm) |mm| self.gpa.free(mm.tokens);
                 self.gpa.free(sub.prompt_ids);
+                if (self.sched.findReqIndex(sched_id)) |ridx| {
+                    self.sched.requests.items[ridx].progress = sub.progress;
+                }
                 entry.sched_id = sched_id;
                 active.append(self.gpa, entry) catch {
                     self.sched.cancel(sched_id);
@@ -1002,7 +1072,20 @@ pub const MultiClientHub = struct {
                 if (ema_decode_tps > 0.0 and now_ms - last_decode_ms > tps_hold_ms) ema_decode_tps = 0.0;
             }
 
-            // 4. Signal any finished/cancelled channels and reap their scheduler entries.
+            // 4. Signal any finished/cancelled channels, reap entries, and refresh queued positions (#188).
+            var total_queued: u32 = 0;
+            for (self.sched.requests.items) |*r| {
+                if (r.status == .queued or r.status == .swapped) total_queued += 1;
+            }
+            if (total_queued > 0) {
+                var q_pos: u32 = 0;
+                for (self.sched.requests.items) |*r| {
+                    if (r.status == .queued or r.status == .swapped) {
+                        q_pos += 1;
+                        if (r.progress) |p| p.queued(q_pos, total_queued);
+                    }
+                }
+            }
             ai = 0;
             while (ai < active.items.len) {
                 const entry = active.items[ai];

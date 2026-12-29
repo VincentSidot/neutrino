@@ -47,6 +47,18 @@ pub const ChatTemplateKwargsJson = struct {
     reasoning_effort: ?[]const u8 = null,
 };
 
+/// OpenAI `stream_options` object (`include_usage`, plus `#188` `include_progress`).
+pub const StreamOptionsJson = struct {
+    include_usage: ?bool = null,
+    include_progress: ?bool = null,
+};
+
+/// Returns `true` when `"stream_options": {"include_progress": true}` was requested (`#188`).
+pub fn wantsStreamProgress(opts: ?StreamOptionsJson) bool {
+    const so = opts orelse return false;
+    return so.include_progress orelse false;
+}
+
 /// Parsed OpenAI `/v1/chat/completions` request payload.
 pub const ChatRequest = struct {
     model: ?[]const u8 = null,
@@ -60,6 +72,7 @@ pub const ChatRequest = struct {
     top_k: ?u32 = null,
     min_p: ?f32 = null,
     stream: ?bool = null,
+    stream_options: ?StreamOptionsJson = null,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
     chat_template_kwargs: ?ChatTemplateKwargsJson = null,
@@ -110,6 +123,7 @@ pub const CompletionRequest = struct {
     top_k: ?u32 = null,
     min_p: ?f32 = null,
     stream: ?bool = null,
+    stream_options: ?StreamOptionsJson = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta prompt only).

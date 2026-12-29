@@ -13,6 +13,7 @@ const predictor_mod = @import("vram_predictor.zig");
 const dma_worker_mod = @import("vram_dma_worker.zig");
 const types = @import("vram_types.zig");
 const events_mod = @import("vram_events.zig");
+const progress_mod = @import("progress.zig");
 
 /// Atomic GPU/Pinned-RAM resource identifier (`llm.moe`, `llm.dense`, `audio.tts`, `image.dit`, ...).
 pub const ResourceId = predictor_mod.ResourceId;
@@ -163,6 +164,7 @@ pub const VramArbiter = struct {
     grow_hold_count: u32 = 0,
     preload_cond: std.Io.Condition = .init,
     dma_worker: ?*dma_worker_mod.DmaWorker = null,
+    room_hook: ?progress_mod.RoomProgressHook = null,
 
     /// Inhibits (`true`) or re-enables (`false`) elastic MoE regrowth across multi-stage jobs (`#183`).
     pub fn setGrowHold(self: *VramArbiter, hold: bool) void {
@@ -385,18 +387,20 @@ pub const VramArbiter = struct {
 
     /// Legacy v1 `acquire(AuxKind, ...)` wrapper delegating to `acquireResource`.
     pub fn acquire(self: *VramArbiter, kind: AuxKind, need_bytes: u64, now_ms: i64) Lease {
-        var lease = self.acquireResource(kind.toResourceId(), need_bytes, now_ms);
+        return self.acquireWithRoom(kind, need_bytes, now_ms, null);
+    }
+    /// Acquires GPU VRAM for `kind`, notifying `room_hook` if eviction/shrink runs (`#188`).
+    pub fn acquireWithRoom(self: *VramArbiter, kind: AuxKind, need_bytes: u64, now_ms: i64, room_hook: ?progress_mod.RoomProgressHook) Lease {
+        var lease = self.acquireResourceWithRoom(kind.toResourceId(), need_bytes, now_ms, room_hook);
         lease.kind = kind;
         return lease;
     }
-
-    /// Acquires GPU VRAM for `res` via the cost-aware eviction cascade:
-    /// 1. Free card headroom under `vram_ceiling_mib`.
-    /// 2. Cheap `llm.moe` knee shrink (`hit_rate >= 0.98`, up to `moe_knee_drop_mib`).
-    /// 3. Evict idle non-pinned `.reclaimable` / `.gpu_resident` discrete units in ascending GDSF order.
-    /// 4. Shrink `llm.moe` to `moe_min_mib` and `llm.kv_hot` to `kv_hot_min_mib`.
-    /// 5. Streaming-fallback lease if supported, else `granted = false`.
+    /// Acquires GPU VRAM for `res` via the cost-aware eviction cascade.
     pub fn acquireResource(self: *VramArbiter, res: ResourceId, need_bytes: u64, now_ms: i64) Lease {
+        return self.acquireResourceWithRoom(res, need_bytes, now_ms, null);
+    }
+    /// Like `acquireResource`, notifying `room_hook` whenever a victim leaves VRAM (`#188`).
+    pub fn acquireResourceWithRoom(self: *VramArbiter, res: ResourceId, need_bytes: u64, now_ms: i64, room_hook: ?progress_mod.RoomProgressHook) Lease {
         self.mu.lockUncancelable(self.io);
 
         const idx = @backingInt(res);
@@ -425,39 +429,34 @@ pub const VramArbiter = struct {
         _ = self.predictor.onStageEvent(res, .start, 0.0, now_ms, bus);
 
         if (extra_mib > 0) {
+            self.room_hook = room_hook;
             const ok = self.ensureVramRoomLocked(res, extra_mib, now_ms);
             if (!ok) {
-                // Step 5: try layer-streaming fallback (e.g. audio.jev < 120 MiB) if configured.
                 if (s.streaming_fallback_bytes > 0 and s.streaming_fallback_bytes < need_bytes) {
                     const fb_extra: u64 = if (s.streaming_fallback_bytes > s.vram_bytes) s.streaming_fallback_bytes - s.vram_bytes else 0;
                     const fb_mib: u64 = (fb_extra + (1 << 20) - 1) >> 20;
-                    if (fb_mib == 0 or self.ensureVramRoomLocked(res, fb_mib, now_ms)) {
+                    const fb_ok = fb_mib == 0 or self.ensureVramRoomLocked(res, fb_mib, now_ms);
+                    if (fb_ok) {
+                        self.room_hook = null;
                         s.registered = true;
                         s.active_leases += 1;
                         if (res.isRealTimeAudio()) _ = self.audio_active.fetchAdd(1, .acq_rel);
                         s.last_used_ms = now_ms;
                         s.vram_bytes = @max(s.vram_bytes, s.streaming_fallback_bytes);
-                        if (!was_in_vram) {
-                            s.state = .gpu_resident;
-                            s.total_reloads += 1;
-                        } else {
-                            s.state = .gpu_resident;
-                        }
+                        s.state = .gpu_resident;
+                        if (!was_in_vram) s.total_reloads += 1;
                         if (prev_state != .gpu_resident) {
                             self.pushEventLocked(res, prev_state, .gpu_resident, s.vram_bytes, s.pinned_bytes, .request, now_ms);
                         }
                         self.mu.unlock(self.io);
-                        return .{
-                            .res = res,
-                            .requested_bytes = s.streaming_fallback_bytes,
-                            .granted = true,
-                            .streaming_fallback = true,
-                        };
+                        return .{ .res = res, .requested_bytes = s.streaming_fallback_bytes, .granted = true, .streaming_fallback = true };
                     }
                 }
+                self.room_hook = null;
                 self.mu.unlock(self.io);
                 return .{ .res = res, .requested_bytes = need_bytes, .granted = false };
             }
+            self.room_hook = null;
         }
 
         s.registered = true;
@@ -1150,6 +1149,7 @@ pub const VramArbiter = struct {
                     const want = @min(avail_knee, ((deficit + slab_mib - 1) / slab_mib) * slab_mib);
                     const next_moe = cur_moe -| want;
                     if (next_moe < cur_moe) {
+                        if (self.room_hook) |rh| rh.report("llm.moe");
                         h.setMoeMib(h.ctx, next_moe, false);
                         self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_moe << 20;
                         deficit -|= (cur_moe - next_moe);
@@ -1188,6 +1188,7 @@ pub const VramArbiter = struct {
             if (cur_kv > self.kv_hot_min_mib) {
                 const drop = @min(cur_kv - self.kv_hot_min_mib, deficit);
                 const next_kv = cur_kv - drop;
+                if (self.room_hook) |rh| rh.report("llm.kv_hot");
                 kh.setKvMib(kh.ctx, next_kv);
                 self.slots[@backingInt(ResourceId.llm_kv_hot)].vram_bytes = next_kv << 20;
                 deficit -|= drop;
@@ -1250,6 +1251,7 @@ pub const VramArbiter = struct {
             s.total_evictions += 1;
             self.predictor.recordPrefetchWasted(rid);
             self.pushEventLocked(rid, prev_state, next_state, 0, s.pinned_bytes, .pressure, now_ms);
+            if (self.room_hook) |rh| rh.report(rid.asStr());
             if (cb) |f| {
                 if (ctx) |cx| f(cx);
             }

@@ -9,6 +9,7 @@ const dflash = @import("dflash");
 const common = @import("common.zig");
 const decode_policy = @import("decode_policy.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
 const llm_backend = @import("llm_backend.zig");
 const loop_detector = @import("loop_detector.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
@@ -231,6 +232,13 @@ pub const SingleSlotBase = struct {
     active_requests: std.atomic.Value(u32) = .init(0),
     queued_requests: std.atomic.Value(u32) = .init(0),
     cancel_requested: std.atomic.Value(bool) = .init(false),
+    /// FIFO waiter queue guarding single-slot engine contention with live `queued` positions (`#188`).
+    queue_mu: std.Io.Mutex = .init,
+    queue_cond: std.Io.Condition = .init,
+    next_ticket: u64 = 1,
+    waiters: [64]u64 = @splat(0),
+    waiter_len: usize = 0,
+    slot_busy: bool = false,
 
     /// Initializes the shared base state and configures the local `VramArbiter` when unattached.
     pub fn init(
@@ -327,6 +335,94 @@ pub const SingleSlotBase = struct {
         defer self.stats_mu.unlock(self.io);
         if (!require_positive or decode_tps > 0.0) self.last_decode_tps = decode_tps;
         if (!require_positive or prefill_tps > 0.0) self.last_prefill_tps = prefill_tps;
+    }
+
+    /// Acquires exclusive single-slot engine access in FIFO order, reporting `queued`
+    /// position ONLY when another request already holds the slot (`#188`).
+    /// Returns `false` if cancelled while waiting in line.
+    pub fn acquireEngineSlot(
+        self: *SingleSlotBase,
+        prog: ?*progress.RequestProgress,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) bool {
+        self.queue_mu.lockUncancelable(self.io);
+        if (!self.slot_busy and self.waiter_len == 0) {
+            self.slot_busy = true;
+            self.queue_mu.unlock(self.io);
+            self.engine_mu.lockUncancelable(self.io);
+            _ = self.active_requests.fetchAdd(1, .acq_rel);
+            return true;
+        }
+        const my_ticket = self.next_ticket;
+        self.next_ticket +%= 1;
+        var in_ring = false;
+        if (self.waiter_len < self.waiters.len) {
+            self.waiters[self.waiter_len] = my_ticket;
+            self.waiter_len += 1;
+            in_ring = true;
+        }
+        _ = self.queued_requests.fetchAdd(1, .acq_rel);
+        while (true) {
+            if (cancel_flag) |cf| {
+                if (cf.load(.acquire)) {
+                    if (in_ring) self.removeWaiterLocked(my_ticket);
+                    _ = self.queued_requests.fetchSub(1, .acq_rel);
+                    self.queue_cond.broadcast(self.io);
+                    self.queue_mu.unlock(self.io);
+                    return false;
+                }
+            }
+            const is_front = if (in_ring) (self.waiter_len > 0 and self.waiters[0] == my_ticket) else (self.waiter_len == 0);
+            if (!self.slot_busy and is_front) {
+                if (in_ring) self.removeWaiterLocked(my_ticket);
+                self.slot_busy = true;
+                _ = self.queued_requests.fetchSub(1, .acq_rel);
+                self.queue_cond.broadcast(self.io);
+                self.queue_mu.unlock(self.io);
+                self.engine_mu.lockUncancelable(self.io);
+                _ = self.active_requests.fetchAdd(1, .acq_rel);
+                return true;
+            }
+            const pos: u32 = self.waiterPosLocked(my_ticket);
+            const total_q: u32 = @max(pos, self.queued_requests.load(.acquire));
+            self.queue_mu.unlock(self.io);
+            if (prog) |p| p.queued(pos, total_q);
+            self.queue_mu.lockUncancelable(self.io);
+            const front_now = if (in_ring) (self.waiter_len > 0 and self.waiters[0] == my_ticket) else (self.waiter_len == 0);
+            if (!self.slot_busy and front_now) continue;
+            if (cancel_flag) |cf| if (cf.load(.acquire)) continue;
+            self.queue_cond.waitUncancelable(self.io, &self.queue_mu);
+        }
+    }
+
+    fn waiterPosLocked(self: *const SingleSlotBase, ticket: u64) u32 {
+        for (self.waiters[0..self.waiter_len], 0..) |t, idx| {
+            if (t == ticket) return @intCast(idx + 1);
+        }
+        return @intCast(@max(self.waiter_len, 1));
+    }
+
+    fn removeWaiterLocked(self: *SingleSlotBase, ticket: u64) void {
+        for (self.waiters[0..self.waiter_len], 0..) |t, idx| {
+            if (t == ticket) {
+                var j = idx;
+                while (j + 1 < self.waiter_len) : (j += 1) {
+                    self.waiters[j] = self.waiters[j + 1];
+                }
+                self.waiter_len -= 1;
+                return;
+            }
+        }
+    }
+
+    /// Releases exclusive single-slot engine access and wakes the next FIFO waiter (`#188`).
+    pub fn releaseEngineSlot(self: *SingleSlotBase) void {
+        _ = self.active_requests.fetchSub(1, .acq_rel);
+        self.engine_mu.unlock(self.io);
+        self.queue_mu.lockUncancelable(self.io);
+        self.slot_busy = false;
+        self.queue_cond.broadcast(self.io);
+        self.queue_mu.unlock(self.io);
     }
 
     /// Signals cooperative cancellation for an active request, returning `true` if busy.

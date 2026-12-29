@@ -136,6 +136,8 @@ pub const Config = struct {
     lora_mode: weights.lora.ApplyMode = .auto,
     /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
     g8i8_dir: ?[]const u8 = null,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -375,6 +377,7 @@ pub const NemoChonkEngine = struct {
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
             .g8i8_dir = cfg.g8i8_dir,
+            .load_progress = cfg.load_progress,
         });
         errdefer ckpt.deinit();
 

@@ -9,6 +9,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Optional progress callback for vision encoding (`#188`: images or parts).
+pub const VisionProgressHook = struct {
+    ctx: *anyopaque,
+    onProgressFn: *const fn (ctx: *anyopaque, done: u32, total: u32, is_parts: bool) void,
+
+    /// Reports vision progress (`done` out of `total` images or parts).
+    pub fn report(self: VisionProgressHook, done: u32, total: u32, is_parts: bool) void {
+        self.onProgressFn(self.ctx, done, total, is_parts);
+    }
+};
+
 /// Decoded 8-bit RGB image in row-major interleaved `RGBRGB...` layout.
 pub const RgbImage = struct {
     width: u32,

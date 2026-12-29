@@ -22,6 +22,7 @@ const nc_vision = @import("nemochonk_vision.zig");
 const scheduler = @import("scheduler.zig");
 const vision_http = @import("vision_http.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const disk_cache = @import("disk_cache.zig");
@@ -102,6 +103,8 @@ pub const InitOptions = struct {
     g8i8_dir: ?[]const u8 = null,
     /// Optional per-model `.zon` preset sampling overrides (`#169`).
     sampling_presets: sampling_presets.PresetOverrides = .{},
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -179,6 +182,7 @@ pub const NemoChonkBackend = struct {
             .lora_path = opts.lora_path,
             .lora_scale = opts.lora_scale,
             .lora_mode = opts.lora_mode,
+            .load_progress = opts.load_progress,
         }, if (skip_native_mtp) 0 else opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
         if (opts.kv_disk_dir) |kd| adapter.attachDiskCacheWithKeyRing(kd, opts.kv_disk_max_bytes, opts.kv_key_ring) catch |err| {
@@ -546,7 +550,7 @@ pub const NemoChonkBackend = struct {
             .cache_pinned = req.opts.cache_policy == .pin,
             .no_disk_cache = req.opts.no_disk_cache,
             .kv_key_id = req.opts.kv_key_id,
-            .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
+            .progress = if (req.progress) |rp| rp.asDflashHook() else if (req.live_metrics != null) live_bridge.asHook() else null,
             .latent = .{ .steps = req.opts.latent_steps, .top_k = req.opts.latent_top_k, .temp = req.opts.latent_temp, .min_entropy = req.opts.latent_min_entropy, .stop_prob = req.opts.latent_stop_prob },
             .probe_logit_ids3 = req.opts.probe_logit_ids3,
             .cancel_flag = req.opts.cancel_flag,
@@ -567,7 +571,7 @@ pub const NemoChonkBackend = struct {
                 };
                 defer driver.deinit();
 
-                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, req.session_id, gen_req, driver.asTokenSink()) catch |err| {
+                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, req.session_id, gen_req, driver.asTokenSink(), req.progress) catch |err| {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
@@ -586,7 +590,7 @@ pub const NemoChonkBackend = struct {
                 };
                 defer driver.deinit();
 
-                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, req.session_id, gen_req, driver.asTokenSink()) catch |err| {
+                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, req.session_id, gen_req, driver.asTokenSink(), req.progress) catch |err| {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
@@ -952,13 +956,15 @@ pub const NemoChonkBackend = struct {
         session_id: ?scheduler.SessionId,
         gen_req_in: nemochonk.serve_adapter.GenerateRequest,
         sink: nemochonk.serve_adapter.TokenSink,
+        req_prog: ?*progress.RequestProgress,
     ) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.GenerateResult {
         // Acquire ephemeral VramArbiter lease for Pixtral Vision BEFORE locking `engine_mu`
         // so elastic MoE slab shrink (if ever needed) cannot deadlock on `engine_mu`.
         var vis_lease: ?vram_arbiter.Lease = null;
         if (raw_images.len > 0) {
             const est_bytes = vision.PixtralEncoder.estimateVramBytes(raw_images, .q8_tf32);
-            const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
+            const room_hook = if (req_prog) |rp| rp.asRoomHook() else null;
+            const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
             if (!lease.granted) return error.VramLimitExceeded;
             vis_lease = lease;
         }
@@ -967,14 +973,12 @@ pub const NemoChonkBackend = struct {
         };
 
         if (gen_req_in.cancel_flag) |cf| if (cf.load(.acquire)) return .{ .prompt_tokens = @intCast(prompt_ids.len) };
-        _ = self.base.queued_requests.fetchAdd(1, .acq_rel);
-        self.base.engine_mu.lockUncancelable(self.base.io);
-        _ = self.base.queued_requests.fetchSub(1, .acq_rel);
-        _ = self.base.active_requests.fetchAdd(1, .acq_rel);
+        if (!self.base.acquireEngineSlot(req_prog, gen_req_in.cancel_flag)) {
+            return .{ .prompt_tokens = @intCast(prompt_ids.len) };
+        }
         defer {
             self.refreshCachedStatsLocked();
-            _ = self.base.active_requests.fetchSub(1, .acq_rel);
-            self.base.engine_mu.unlock(self.base.io);
+            self.base.releaseEngineSlot();
         }
         if (gen_req_in.cancel_flag) |cf| if (cf.load(.acquire)) return .{ .prompt_tokens = @intCast(prompt_ids.len) };
         try self.base.context.setCurrent();
@@ -990,7 +994,11 @@ pub const NemoChonkBackend = struct {
         defer if (session_combined) |buf| self.base.gpa.free(buf);
 
         if (raw_images.len > 0) {
-            const prep = try nc_vision.encodeAndExpandImages(
+            const vis_prog: ?vision.VisionProgressHook = if (req_prog) |rp| .{
+                .ctx = rp,
+                .onProgressFn = rp.asVisionHook().onProgressFn,
+            } else null;
+            const prep = try nc_vision.encodeAndExpandImagesWithProgress(
                 self.base.gpa,
                 self.base.io,
                 &self.pixtral_enc,
@@ -1001,6 +1009,7 @@ pub const NemoChonkBackend = struct {
                 self.adapter.eng.stream,
                 prompt_ids,
                 raw_images,
+                vis_prog,
             );
             expanded_owned = prep.expanded;
             embeds_owned = prep.embeds;

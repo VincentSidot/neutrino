@@ -17,6 +17,8 @@ pub const ofa = @import("ofa.zig");
 /// Live continuous vision stream combining NVDEC, OFA motion gating, GPU resize/norm, and `VisionEncoder`.
 pub const stream = @import("stream.zig");
 
+/// Optional progress callback for vision encoding (`#188`).
+pub const VisionProgressHook = image.VisionProgressHook;
 /// Decoded interleaved RGB8 image buffer.
 pub const RgbImage = image.RgbImage;
 /// Preprocessing constraints (patch/merge grid sizes and pixel limits).

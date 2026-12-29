@@ -357,6 +357,8 @@ pub const ServeAdapter = struct {
             if (self.disk_cache) |dc| {
                 if (dc.store.findBestPrefixIndexForKey(prompt_tokens, 0, null, req.kv_key_id)) |l3_idx| {
                     if (dc.store.entries.items[l3_idx].tokens.len > prefix_len) {
+                        const l3_toks: u32 = @intCast(dc.store.entries.items[l3_idx].tokens.len);
+                        if (req.progress) |p| p.onRestore(0, l3_toks);
                         if (dc.findBestPrefixAndLoadForKey(self.gpa, prompt_tokens, req.kv_key_id)) |maybe_snap| {
                             if (maybe_snap) |loaded_val| {
                                 var loaded = loaded_val;
@@ -364,6 +366,7 @@ pub const ServeAdapter = struct {
                                 if (self.restoreKvSnapshot(&loaded.kv, loaded.tokens)) {
                                     prefix_len = @intCast(loaded.tokens.len);
                                     restored_from_l3 = true;
+                                    if (req.progress) |p| p.onRestore(prefix_len, prefix_len);
                                 } else |err| {
                                     std.log.scoped(.glimmer).warn("L3 restoreKvSnapshot failed: {t}", .{err});
                                 }
@@ -396,12 +399,15 @@ pub const ServeAdapter = struct {
                 defer kres.wipe();
                 const key_ok = (kres != .skip_missing_key and kres != .skip_require_key);
                 if (key_ok and toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.containsForKey(toks, req.kv_key_id)) {
+                    const save_n: u32 = @intCast(toks.len);
+                    if (req.progress) |p| p.onSave(0, save_n);
                     if (self.saveKvSnapshot(self.gpa)) |snap_val| {
                         var snap = snap_val;
                         defer snap.deinit(self.gpa);
                         _ = dc.saveForKey(toks, req.cache_namespace_hash, req.cache_pinned, req.kv_key_id, &snap) catch |err| {
                             std.log.scoped(.glimmer).warn("Glimmer L3 save failed ({d} tok): {t}", .{ toks.len, err });
                         };
+                        if (req.progress) |p| p.onSave(save_n, save_n);
                     } else |err| {
                         std.log.scoped(.glimmer).warn("Glimmer L3 saveKvSnapshot failed: {t}", .{err});
                     }

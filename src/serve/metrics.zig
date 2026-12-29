@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const openai = @import("openai.zig");
+const progress = @import("progress.zig");
 const Allocator = std.mem.Allocator;
 
 /// Single completed request telemetry entry.
@@ -263,6 +264,8 @@ pub const MetricsStore = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
     live: LiveProgress = .{},
+    /// Lock-free per-request progress table backing `GET /v1/metrics` `"requests"` and oldest-first `"live"` (`#188`).
+    requests: progress.RequestTable = .{},
     start_ms: i64,
     next_id: u64 = 1,
     total_requests: u64 = 0,
@@ -314,8 +317,21 @@ pub const MetricsStore = struct {
         self.live.finish();
     }
 
-    /// Lock-free: returns a consistent snapshot of the live request progress at `now_ms`.
+    /// Registers a per-request progress tracker in this store's lock-free `RequestTable` (`#188`).
+    pub fn beginRequest(self: *MetricsStore, req_id: u64, sink: ?progress.Sink) progress.RequestProgress {
+        return progress.RequestProgress.init(&self.requests, self.io, req_id, sink);
+    }
+
+    /// Lock-free: snapshots all active tracked requests sorted oldest-first (`#188`).
+    pub fn snapshotActiveRequests(self: *const MetricsStore, out: *[progress.max_requests]progress.Snapshot, now_ms: i64) usize {
+        return self.requests.snapshotAll(out, now_ms);
+    }
+
+    /// Lock-free: returns a consistent snapshot of the oldest active request (falling back to legacy `live`, `#188`).
     pub fn liveSnapshot(self: *const MetricsStore, now_ms: i64) LiveSnapshot {
+        var reqs: [progress.max_requests]progress.Snapshot = undefined;
+        const n = self.requests.snapshotAll(&reqs, progress.nowMs(self.io));
+        if (n > 0) return liveFromProgress(reqs[0]);
         return self.live.snapshot(now_ms);
     }
 
@@ -359,9 +375,12 @@ pub const MetricsStore = struct {
         const tot_mtp_drf = self.total_mtp_drafted;
         const tot_tools = self.total_tool_calls;
         const now_ms = nowMs(self.io);
+        const mono_now_ms = progress.nowMs(self.io);
         const uptime_s: f64 = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.start_ms))) / 1000.0;
         self.mu.unlock(self.io);
-        const live = self.liveSnapshot(now_ms);
+        var active_reqs: [progress.max_requests]progress.Snapshot = undefined;
+        const active_n = self.requests.snapshotAll(&active_reqs, mono_now_ms);
+        const live: LiveSnapshot = if (active_n > 0) liveFromProgress(active_reqs[0]) else self.live.snapshot(now_ms);
 
         var ttfts: [capacity]f64 = undefined;
         var dec_tps: [capacity]f64 = undefined;
@@ -439,7 +458,7 @@ pub const MetricsStore = struct {
         try out.print(
             gpa,
             "\"live\":{{\"phase\":\"{s}\",\"prefill_done\":{d},\"prefill_total\":{d}," ++
-                "\"cached_tokens\":{d},\"decode_tokens\":{d},\"elapsed_ms\":{d},\"live_tps\":{d:.2}}},",
+                "\"cached_tokens\":{d},\"decode_tokens\":{d},\"elapsed_ms\":{d},\"live_tps\":{d:.2}}},\"requests\":[",
             .{
                 live.phase.asStr(),
                 live.prefill_done,
@@ -450,6 +469,11 @@ pub const MetricsStore = struct {
                 live.live_tps,
             },
         );
+        for (active_reqs[0..active_n], 0..) |rs, ridx| {
+            if (ridx > 0) try out.append(gpa, ',');
+            try progress.appendMetricsRequestJson(gpa, &out, rs);
+        }
+        try out.appendSlice(gpa, "],");
 
         try out.print(
             gpa,
@@ -621,6 +645,24 @@ pub const MetricsStore = struct {
         return out.toOwnedSlice(gpa);
     }
 };
+
+fn liveFromProgress(s: progress.Snapshot) LiveSnapshot {
+    const phase: Phase = switch (s.stage) {
+        .none => .idle,
+        .decode, .save => .decoding,
+        .queued, .room, .load, .restore, .vision, .prefill => .prefilling,
+    };
+    return .{
+        .task_id = s.id,
+        .phase = phase,
+        .prefill_done = s.prefill_done,
+        .prefill_total = s.prefill_total,
+        .cached_tokens = s.cached,
+        .decode_tokens = if (phase == .decoding) s.decode_tokens else 0,
+        .elapsed_ms = s.elapsed_ms,
+        .live_tps = s.tps,
+    };
+}
 
 fn percentile(sorted: []const f64, p: f64) f64 {
     if (sorted.len == 0) return 0.0;

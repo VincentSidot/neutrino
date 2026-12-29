@@ -85,6 +85,8 @@ pub const session = @import("session.zig");
 pub const tool_call = @import("tool_call.zig");
 /// Dynamic `allowed_tools` / `tool_mode` sampler logit masking (`#70`).
 pub const tool_mask = @import("tool_mask.zig");
+/// Per-request lifecycle progress tracking, lock-free multi-request telemetry, and SSE framing (`#188`).
+pub const progress = @import("progress.zig");
 /// In-memory live metrics ring buffer & JSON telemetry (`#43`).
 pub const metrics = @import("metrics.zig");
 /// OpenAI wire types, multimodal content extraction, and JSON/SSE formatters.
@@ -115,6 +117,8 @@ test {
     _ = sampler;
     _ = sampling_presets;
     _ = model_defaults;
+    _ = progress;
+    _ = @import("progress_test.zig");
     _ = asd;
     _ = later;
     _ = prefix_cache;

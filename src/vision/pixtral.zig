@@ -520,7 +520,19 @@ pub const PixtralEncoder = struct {
         compute_stream: ?cuda.Stream,
         borrow: ?VramBorrowHook,
     ) Error![]EncodedImage {
-        return self.encodeBatchWithCaptures(gpa, raw_images, compute_stream, borrow, null);
+        return self.encodeBatchWithCapturesAndProgress(gpa, raw_images, compute_stream, borrow, null, null);
+    }
+
+    /// Like `encodeBatch`, reporting per-image progress via `on_progress` (`#188`).
+    pub fn encodeBatchWithProgress(
+        self: *PixtralEncoder,
+        gpa: Allocator,
+        raw_images: []const image.RgbImage,
+        compute_stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+        on_progress: ?image.VisionProgressHook,
+    ) Error![]EncodedImage {
+        return self.encodeBatchWithCapturesAndProgress(gpa, raw_images, compute_stream, borrow, null, on_progress);
     }
 
     /// Same as `encodeBatch`, with optional `captures` populated on image `0` for
@@ -533,7 +545,21 @@ pub const PixtralEncoder = struct {
         borrow: ?VramBorrowHook,
         captures: ?CaptureHooks,
     ) Error![]EncodedImage {
+        return self.encodeBatchWithCapturesAndProgress(gpa, raw_images, compute_stream, borrow, captures, null);
+    }
+
+    fn encodeBatchWithCapturesAndProgress(
+        self: *PixtralEncoder,
+        gpa: Allocator,
+        raw_images: []const image.RgbImage,
+        compute_stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+        captures: ?CaptureHooks,
+        on_progress: ?image.VisionProgressHook,
+    ) Error![]EncodedImage {
         if (raw_images.len == 0) return &.{};
+        const total_imgs: u32 = @intCast(raw_images.len);
+        if (on_progress) |cb| cb.report(0, total_imgs, false);
         const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
 
         // 1. Preprocess every image on CPU so we know exact max activation scratch.
@@ -616,6 +642,7 @@ pub const PixtralEncoder = struct {
         }
 
         for (preprocs, 0..) |pre, i| {
+            if (on_progress) |cb| cb.report(@intCast(i), total_imgs, false);
             const img_caps: ?CaptureHooks = if (i == 0) captures else null;
             const embd = try self.runOne(
                 gpa,
@@ -637,6 +664,7 @@ pub const PixtralEncoder = struct {
                 .embd = embd,
             };
             res_done = i + 1;
+            if (on_progress) |cb| cb.report(@intCast(res_done), total_imgs, false);
         }
 
         if (compute_stream) |s| try s.synchronize() else try cuda.Context.synchronize();

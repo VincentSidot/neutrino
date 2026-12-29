@@ -281,9 +281,23 @@ pub const GlimmerVisionEncoder = struct {
         gpa: Allocator,
         images: []const image.RgbImage,
         stream_opt: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+    ) Error![]EncodedImage {
+        return self.encodeBatchWithProgress(gpa, images, stream_opt, borrow, null);
+    }
+
+    /// Like `encodeBatch`, reporting per-image progress via `on_progress` (`#188`).
+    pub fn encodeBatchWithProgress(
+        self: *GlimmerVisionEncoder,
+        gpa: Allocator,
+        images: []const image.RgbImage,
+        stream_opt: ?cuda.Stream,
         _: ?VramBorrowHook,
+        on_progress: ?image.VisionProgressHook,
     ) Error![]EncodedImage {
         if (images.len == 0) return &.{};
+        const total_imgs: u32 = @intCast(images.len);
+        if (on_progress) |cb| cb.report(0, total_imgs, false);
         const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
         const stream = stream_opt orelse try cuda.Stream.create(.{ .non_blocking = true });
         defer if (stream_opt == null) stream.destroy() catch |err| log.warn("glimmer_vision stream destroy failed: {t}", .{err});
@@ -298,6 +312,7 @@ pub const GlimmerVisionEncoder = struct {
         for (images) |img| {
             out[built] = try self.encodeSingle(gpa, img, stream);
             built += 1;
+            if (on_progress) |cb| cb.report(@intCast(built), total_imgs, false);
         }
 
         const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;

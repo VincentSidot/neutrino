@@ -266,6 +266,17 @@ pub fn readFromHeaderParallel(
     };
 }
 
+/// Optional byte-level progress callback for multi-threaded GGUF arena loading (`#188`).
+pub const ByteProgressHook = struct {
+    ctx: *anyopaque,
+    onBytesFn: *const fn (ctx: *anyopaque, done_bytes: u64, total_bytes: u64) void,
+
+    /// Reports cumulative `done_bytes` read out of `total_bytes`.
+    pub fn report(self: ByteProgressHook, done_bytes: u64, total_bytes: u64) void {
+        self.onBytesFn(self.ctx, done_bytes, total_bytes);
+    }
+};
+
 /// Multi-threaded variant of `readFromHeaderWithLora` (`#155`): resolves all
 /// LoRA matches upfront on the calling thread (`MatchTracker` remains single-threaded),
 /// then runs GGUF reads, load-time LoRA merges, and device-layout repacking in
@@ -278,6 +289,20 @@ pub fn readFromHeaderWithLoraParallel(
     placements: []const model.resolve.Placed,
     arena: []u8,
     lora_ctx: ?*LoraLoadContext,
+) ReadLoraParallelError!void {
+    return readFromHeaderWithLoraParallelProgress(gpa, io, file, header, placements, arena, lora_ctx, null);
+}
+
+/// Like `readFromHeaderWithLoraParallel`, reporting cumulative bytes read via `on_bytes` (`#188`).
+pub fn readFromHeaderWithLoraParallelProgress(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    header: *const gguf.Header,
+    placements: []const model.resolve.Placed,
+    arena: []u8,
+    lora_ctx: ?*LoraLoadContext,
+    on_bytes: ?ByteProgressHook,
 ) ReadLoraParallelError!void {
     const RowTask = struct {
         placed_idx: usize,
@@ -363,6 +388,9 @@ pub fn readFromHeaderWithLoraParallel(
         row_scratch_len: usize,
         next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        total_bytes: u64 = 0,
+        on_bytes: ?ByteProgressHook = null,
         err_mu: std.Io.Mutex = .init,
         first_err: ?ReadLoraParallelError = null,
 
@@ -399,6 +427,12 @@ pub fn readFromHeaderWithLoraParallel(
                     s.recordErr(err);
                     return;
                 };
+                if (s.on_bytes) |cb| {
+                    const row_bytes = placed.tensor.format.bytesFor(placed.tensor.shape[0]);
+                    const task_bytes = t.row_count * row_bytes;
+                    const done = s.done_bytes.fetchAdd(task_bytes, .monotonic) + task_bytes;
+                    cb.report(done, s.total_bytes);
+                }
             }
         }
 
@@ -488,7 +522,10 @@ pub fn readFromHeaderWithLoraParallel(
         .lora_scale = if (lora_ctx) |c| c.scale else 0.0,
         .a_scratch_len = if (lora_ctx) |c| c.a_scratch.len else 0,
         .row_scratch_len = if (lora_ctx) |c| c.row_scratch.len else 0,
+        .total_bytes = total_bytes,
+        .on_bytes = on_bytes,
     };
+    if (on_bytes) |cb| cb.report(0, total_bytes);
 
     var handles: [12]?std.Thread = @splat(null);
     var spawned: usize = 0;
@@ -530,6 +567,9 @@ pub fn requantQ6ToSoaQ4Parallel(
         next_chunk: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         n_chunks: usize,
         err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        total_bytes: u64 = 0,
+        on_bytes: ?ByteProgressHook = null,
         err_mu: std.Io.Mutex = .init,
         first_err: ?RequantParallelError = null,
 

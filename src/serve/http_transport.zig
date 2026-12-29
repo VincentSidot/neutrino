@@ -5,7 +5,6 @@
 const std = @import("std");
 const log = std.log.scoped(.http);
 const builtin = @import("builtin");
-const common = @import("common.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -532,10 +531,19 @@ pub fn respondJsonError(
 }
 
 /// Emits a terminal SSE error event followed by `data: [DONE]` and ends the chunked stream (`#51`).
-pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: common.Error) std.Io.Writer.Error!void {
+pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: anyerror) std.Io.Writer.Error!void {
     const msg = switch (err) {
         error.ContextExceeded => "prompt exceeds max_ctx",
         error.EmptyPrompt => "empty prompt",
+        error.UnknownModel => "unknown model",
+        error.NoModelLoaded => "no model loaded (use POST /v1/models/load)",
+        error.ModelBusy => "model swap blocked by active requests",
+        error.LoadFailed => "failed to load requested model",
+        error.CudaContextPoisoned => "cuda_context_poisoned: GPU context faulted; daemon restart required",
+        error.InvalidRole => "unsupported message role for this chat template",
+        error.UnsupportedTools => "tools are not supported by this model's chat template",
+        error.TokenizeFailed => "failed to tokenize prompt",
+        error.VisionNotConfigured => "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>",
         else => "generation failed",
     };
     var buf: [256]u8 = undefined;

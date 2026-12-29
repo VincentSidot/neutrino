@@ -30,6 +30,7 @@ const common = @import("common.zig");
 const hub_mod = @import("hub.zig");
 const scheduler = @import("scheduler.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
 const openai = @import("openai.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const daemon_config = @import("daemon_config.zig");
@@ -156,6 +157,12 @@ pub const ModelManagerBackend = struct {
     loading_id: ?[]const u8 = null,
     in_flight: u32 = 0,
     last_activity_ms: i64 = 0,
+    /// Atomic weight-loading progress shared with concurrent waiters (`#188`).
+    load_done_bytes: std.atomic.Value(u64) = .init(0),
+    load_total_bytes: std.atomic.Value(u64) = .init(0),
+    /// Optional host-only test hook simulating model load without CUDA (`#188`).
+    testLoadFn: ?*const fn (ctx: *anyopaque, preset: *const daemon_config.ModelPreset, on_bytes: progress.ByteProgressHook) ModelOpError!LlmBackend = null,
+    test_load_ctx: ?*anyopaque = null,
 
     const vtable: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -184,6 +191,8 @@ pub const ModelManagerBackend = struct {
         .loadModel = loadModelImpl,
         .unloadModel = unloadModelImpl,
         .ensureModelLoaded = ensureModelLoadedImpl,
+        .ensureModelLoadedWithProgress = ensureModelLoadedWithProgressImpl,
+        .checkModelTarget = checkModelTargetImpl,
         .releaseModel = releaseModelImpl,
         .hasHook = hasHookImpl,
     };
@@ -332,7 +341,7 @@ pub const ModelManagerBackend = struct {
         const preset = self.loaded.findModel(id) orelse return error.UnknownModel;
         self.lifecycle_mu.lockUncancelable(self.io);
         defer self.lifecycle_mu.unlock(self.io);
-        return self.loadModelLockedLifecycle(preset);
+        return self.loadModelLockedLifecycleWithProgress(preset, null);
     }
 
     /// Unloads the active LLM (optionally matching `id`; cancels active requests when `force=true`).
@@ -342,7 +351,33 @@ pub const ModelManagerBackend = struct {
         return self.unloadModelLockedLifecycle(id, force);
     }
 
-    fn loadModelLockedLifecycle(self: *ModelManagerBackend, preset: *const daemon_config.ModelPreset) ModelOpError!void {
+    const LoadProgressRelay = struct {
+        mgr: *ModelManagerBackend,
+        prog: ?*progress.RequestProgress,
+
+        fn onBytes(raw: *anyopaque, done: u64, total: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mgr.load_done_bytes.store(done, .release);
+            self.mgr.load_total_bytes.store(total, .release);
+            if (self.prog) |p| p.loadBytes(done, total);
+        }
+
+        fn asProgressHook(self: *@This()) progress.ByteProgressHook {
+            return .{ .ctx = self, .onBytesFn = onBytes };
+        }
+        fn asCudaHook(self: *@This()) cuda.transfer.ByteProgressHook {
+            return .{ .ctx = self, .onBytesFn = onBytes };
+        }
+        fn asArenaHook(self: *@This()) @import("weights").arena.ByteProgressHook {
+            return .{ .ctx = self, .onBytesFn = onBytes };
+        }
+    };
+
+    fn loadModelLockedLifecycleWithProgress(
+        self: *ModelManagerBackend,
+        preset: *const daemon_config.ModelPreset,
+        prog: ?*progress.RequestProgress,
+    ) ModelOpError!void {
         if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         self.state_mu.lockUncancelable(self.io);
         if (self.active != .unloaded and self.active_id != null and std.mem.eql(u8, self.active_id.?, preset.id)) {
@@ -351,15 +386,40 @@ pub const ModelManagerBackend = struct {
             return;
         }
         const need_unload = self.active != .unloaded;
+        const old_id = self.active_id;
         self.state_mu.unlock(self.io);
 
         if (need_unload) {
+            if (prog) |p| p.room(old_id);
             self.arbiter.setSwapInProgress(true);
             try self.unloadModelLockedLifecycle(null, false);
         }
         defer self.arbiter.setSwapInProgress(false);
 
         if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
+        var relay: LoadProgressRelay = .{ .mgr = self, .prog = prog };
+        self.load_done_bytes.store(0, .release);
+        self.load_total_bytes.store(0, .release);
+
+        if (self.testLoadFn) |tf| {
+            self.state_mu.lockUncancelable(self.io);
+            self.loading_id = preset.id;
+            self.state_mu.unlock(self.io);
+            errdefer {
+                self.state_mu.lockUncancelable(self.io);
+                self.loading_id = null;
+                self.state_mu.unlock(self.io);
+            }
+            const custom_b = try tf(self.test_load_ctx.?, preset, relay.asProgressHook());
+            self.state_mu.lockUncancelable(self.io);
+            self.active = .{ .custom = custom_b };
+            self.active_id = preset.id;
+            self.active_preset = preset;
+            self.loading_id = null;
+            self.last_activity_ms = self.nowMs();
+            self.state_mu.unlock(self.io);
+            return;
+        }
         if (!self.enable_cuda) return error.LoadFailed;
 
         self.state_mu.lockUncancelable(self.io);
@@ -402,19 +462,19 @@ pub const ModelManagerBackend = struct {
         log.info("daemon loading model '{s}' ({s})...", .{ preset.id, preset.arch.name() });
         const t0 = self.nowMs();
         const new_active: ActiveLlm = switch (preset.arch) {
-            .nemochonk => |nc| self.initNemoChonk(preset, nc, ctx) catch |err| {
+            .nemochonk => |nc| self.initNemoChonk(preset, nc, ctx, relay.asCudaHook()) catch |err| {
                 log.err("failed to load NemoChonk preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initNemoChonk", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
-            .qwen4 => |q4| self.initQwen4(preset, q4, ctx) catch |err| {
+            .qwen4 => |q4| self.initQwen4(preset, q4, ctx, relay.asArenaHook()) catch |err| {
                 log.err("failed to load Qwen4 preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initQwen4", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
-            .glimmer => |gl| self.initGlimmer(preset, gl, ctx) catch |err| {
+            .glimmer => |gl| self.initGlimmer(preset, gl, ctx, relay.asCudaHook()) catch |err| {
                 log.err("failed to load Muse-Glimmer preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initGlimmer", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
@@ -543,6 +603,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         nc: daemon_config.NemoChonkSpec,
         ctx: cuda.Context,
+        load_prog: ?cuda.transfer.ByteProgressHook,
     ) nemochonk_backend.Error!ActiveLlm {
         const d = self.loaded.daemon;
         const cold_policy: nemochonk_backend.ColdPolicy = if (std.mem.eql(u8, nc.cold_policy, "silent"))
@@ -583,6 +644,7 @@ pub const ModelManagerBackend = struct {
             .lora_scale = nc.lora_scale,
             .lora_mode = nc.lora_mode,
             .sampling_presets = preset.sampling_presets,
+            .load_progress = load_prog,
         });
         return .{ .nemochonk = backend };
     }
@@ -592,6 +654,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         gl: daemon_config.GlimmerSpec,
         ctx: cuda.Context,
+        load_prog: ?cuda.transfer.ByteProgressHook,
     ) glimmer_backend.Error!ActiveLlm {
         const d = self.loaded.daemon;
         const kv_mode: ?glimmer.KvMode = if (std.mem.eql(u8, gl.kv_mode, "f16"))
@@ -622,6 +685,7 @@ pub const ModelManagerBackend = struct {
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
             .kv_key_ring = &self.kv_key_ring,
             .sampling_presets = preset.sampling_presets,
+            .load_progress = load_prog,
         });
         return .{ .glimmer = backend };
     }
@@ -631,6 +695,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         q4: daemon_config.Qwen4Spec,
         ctx: cuda.Context,
+        load_prog: ?@import("weights").arena.ByteProgressHook,
     ) (scheduler.Error || std.Thread.SpawnError || error{UnsupportedBuild})!ActiveLlm {
         if (comptime !scheduler.is_multi_client) {
             log.err("Qwen4 daemon hot-swap requires a multi-client build (-Dprofile=voice-1m or -Dmax-slots > 1)", .{});
@@ -665,6 +730,7 @@ pub const ModelManagerBackend = struct {
                 .lora_path = q4.lora_path,
                 .lora_scale = q4.lora_scale,
                 .lora_mode = q4.lora_mode,
+                .load_progress = load_prog,
             }, self.kernels.main, self.kernels.mtp, self.kernels.prefill);
             errdefer slot.sched.deinit();
 
@@ -1045,7 +1111,42 @@ pub const ModelManagerBackend = struct {
         return cast(ptr).unloadModel(id, force);
     }
 
+    fn checkModelTargetImpl(ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!llm_backend.ModelTargetCheck {
+        const self = cast(ptr);
+        if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
+        const req_id: ?[]const u8 = if (requested_model) |rm| (if (rm.len > 0) rm else null) else null;
+        const want_preset: ?*const daemon_config.ModelPreset = if (req_id) |rid|
+            self.loaded.findModel(rid) orelse return error.UnknownModel
+        else
+            null;
+
+        self.state_mu.lockUncancelable(self.io);
+        const cur_active = self.active != .unloaded;
+        const cur_id = self.active_id;
+        self.state_mu.unlock(self.io);
+
+        if (cur_active and cur_id != null) {
+            if (want_preset == null or std.mem.eql(u8, cur_id.?, want_preset.?.id)) {
+                return .{ .ready = cur_id.? };
+            }
+        }
+        if (!self.loaded.daemon.autoload_on_request) return error.NoModelLoaded;
+        const target_preset: *const daemon_config.ModelPreset = want_preset orelse blk: {
+            const def_id = self.loaded.daemon.default_model orelse return error.NoModelLoaded;
+            break :blk self.loaded.findModel(def_id) orelse return error.UnknownModel;
+        };
+        return .{ .needs_load = target_preset.id };
+    }
+
     fn ensureModelLoadedImpl(ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!void {
+        return ensureModelLoadedWithProgressImpl(ptr, requested_model, null);
+    }
+
+    fn ensureModelLoadedWithProgressImpl(
+        ptr: *anyopaque,
+        requested_model: ?[]const u8,
+        prog: ?*progress.RequestProgress,
+    ) ModelOpError!void {
         const self = cast(ptr);
         if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         const req_id: ?[]const u8 = if (requested_model) |rm|
@@ -1080,10 +1181,18 @@ pub const ModelManagerBackend = struct {
             break :blk self.loaded.findModel(def_id) orelse return error.UnknownModel;
         };
 
-        self.lifecycle_mu.lockUncancelable(self.io);
+        // If another request is already loading the same model, mirror its byte progress while waiting.
+        while (!self.lifecycle_mu.tryLock()) {
+            if (prog) |p| {
+                const done = self.load_done_bytes.load(.acquire);
+                const total = self.load_total_bytes.load(.acquire);
+                if (total > 0) p.loadBytes(done, total);
+            }
+            self.io.sleep(.fromMilliseconds(100), .awake) catch |err| log.debug("load wait sleep interrupted: {t}", .{err});
+        }
         defer self.lifecycle_mu.unlock(self.io);
 
-        try self.loadModelLockedLifecycle(target_preset);
+        try self.loadModelLockedLifecycleWithProgress(target_preset, prog);
 
         self.state_mu.lockUncancelable(self.io);
         if (self.active == .unloaded) {

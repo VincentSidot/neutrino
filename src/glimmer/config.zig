@@ -429,6 +429,8 @@ pub const EngineConfig = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`/`runtime` supported on Q4_K QAT; `loadtime` rejected, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 /// Detailed GPU memory breakdown reported by `GlimmerEngine.vramBreakdown`.

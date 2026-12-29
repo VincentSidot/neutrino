@@ -2,8 +2,11 @@
 //! collision-free radix cache-key helpers extracted from `scheduler.zig` (`#89`).
 
 const std = @import("std");
+const cuda = @import("cuda");
 const vision = @import("vision");
 const page_cache = @import("page_cache.zig");
+const progress = @import("progress.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
 const types = @import("scheduler_types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -218,6 +221,16 @@ pub fn encodeAndSpliceImages(
     prompt_tokens: []const u32,
     raw_images: []const vision.RgbImage,
 ) types.Error!MultimodalPrompt {
+    return encodeAndSpliceImagesWithProgress(self, prompt_tokens, raw_images, null);
+}
+
+/// Like `encodeAndSpliceImages`, forwarding `room` and `vision` progress into `req_prog` (`#188`).
+pub fn encodeAndSpliceImagesWithProgress(
+    self: anytype,
+    prompt_tokens: []const u32,
+    raw_images: []const vision.RgbImage,
+    req_prog: ?*progress.RequestProgress,
+) types.Error!MultimodalPrompt {
     const ve = &(self.vision_enc orelse return error.VisionNotConfigured);
     const pad_id = self.tok.image_pad_id orelse return error.VisionNotConfigured;
 
@@ -269,7 +282,40 @@ pub fn encodeAndSpliceImages(
         // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
         try self.main_gpu.wait();
         self.bindArbiterElastic();
-        const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, self.activeArbiter().asResourceHook(.vision));
+        const arb = self.activeArbiter();
+        const BorrowRelay = struct {
+            arb: *vram_arbiter.VramArbiter,
+            io: std.Io,
+            room_hook: ?progress.RoomProgressHook,
+            lease: vram_arbiter.Lease = .{ .res = .vision_vit, .kind = .vision, .requested_bytes = 0, .granted = false },
+            fn acquire(raw: *anyopaque, need: u64) bool {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                const now: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(r.io).nanoseconds, std.time.ns_per_ms));
+                r.lease = r.arb.acquireWithRoom(.vision, need, now, r.room_hook);
+                return r.lease.granted;
+            }
+            fn release(raw: *anyopaque, stay: bool) void {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                const now: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(r.io).nanoseconds, std.time.ns_per_ms));
+                r.arb.release(r.lease, stay, now);
+                r.lease.granted = false;
+            }
+        };
+        var relay: BorrowRelay = .{
+            .arb = arb,
+            .io = self.io,
+            .room_hook = if (req_prog) |rp| rp.asRoomHook() else null,
+        };
+        const borrow_hook: cuda.transfer.ResourceHook = .{
+            .ctx = &relay,
+            .acquireFn = BorrowRelay.acquire,
+            .releaseFn = BorrowRelay.release,
+        };
+        const vis_prog: ?vision.VisionProgressHook = if (req_prog) |rp| .{
+            .ctx = rp,
+            .onProgressFn = rp.asVisionHook().onProgressFn,
+        } else null;
+        const fresh = try ve.encodeBatchWithProgress(self.gpa, self.io, miss_imgs.items, null, borrow_hook, vis_prog);
         defer self.gpa.free(fresh);
         for (fresh, miss_indices.items) |enc, dst_i| {
             encoded[dst_i] = enc;

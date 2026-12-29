@@ -19,6 +19,7 @@ const tool_call = @import("tool_call.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
 const openai = @import("openai.zig");
 const scheduler = @import("scheduler.zig");
 const session = @import("session.zig");
@@ -172,6 +173,8 @@ pub const GenerateRequest = struct {
     raw_images: []vision.RgbImage = &.{},
     /// Optional lock-free `MetricsStore` updated live across prefill chunks & decode steps (`#134`).
     live_metrics: ?*metrics.MetricsStore = null,
+    /// Optional per-request lifecycle progress tracker driving `GET /v1/metrics` `"requests"` and SSE progress (`#188`).
+    progress: ?*progress.RequestProgress = null,
 };
 
 /// Parameters for an explicit host-driven speculative decode step (`stepSpeculative`).
@@ -283,6 +286,12 @@ pub const ModelOpError = error{
     OutOfMemory,
 };
 
+/// Result of pre-checking whether `requested_model` is already resident or must be loaded (`#188`).
+pub const ModelTargetCheck = union(enum) {
+    ready: []const u8,
+    needs_load: []const u8,
+};
+
 /// Scoped in-flight inference lease returned by `LlmBackend.ensureModelLoaded` (`#148`).
 /// Keeps the active model pinned against concurrent unload/swap until released.
 pub const ModelLease = struct {
@@ -389,6 +398,10 @@ pub const LlmBackend = struct {
         unloadModel: ?*const fn (ptr: *anyopaque, id: ?[]const u8, force: bool) ModelOpError!void = null,
         /// Optional inference-time model acquire / autoload hook (`#148`). Never called by `GET` routes.
         ensureModelLoaded: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!void = null,
+        /// Optional inference-time model acquire hook with per-request `room`/`load` progress (`#188`).
+        ensureModelLoadedWithProgress: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8, prog: ?*progress.RequestProgress) ModelOpError!void = null,
+        /// Optional read-only pre-check for whether `requested_model` is ready or needs autoload/swap (`#188`).
+        checkModelTarget: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!ModelTargetCheck = null,
         /// Optional release paired with `ensureModelLoaded` (`#148`).
         releaseModel: ?*const fn (ptr: *anyopaque) void = null,
         /// Optional dynamic hook predicate for wrapper backends (`ModelManagerBackend`, `#175`).
@@ -594,9 +607,28 @@ pub const LlmBackend = struct {
         return f(self.ptr, id, force);
     }
 
+    /// Pre-validates `requested_model` without loading it, reporting whether it is ready or needs load/swap (`#188`).
+    pub fn checkModelTarget(self: LlmBackend, requested_model: ?[]const u8) ModelOpError!ModelTargetCheck {
+        if (self.vtable.checkModelTarget) |f| return f(self.ptr, requested_model);
+        return .{ .ready = self.modelName() };
+    }
+
     /// Ensures the requested (or active/default) model is loaded for an inference call and
     /// returns a scoped `ModelLease` pinning it until the request finishes (`#148`).
     pub fn ensureModelLoaded(self: LlmBackend, requested_model: ?[]const u8) ModelOpError!ModelLease {
+        return self.ensureModelLoadedWithProgress(requested_model, null);
+    }
+
+    /// Like `ensureModelLoaded`, forwarding `room` and `load` progress into `prog` (`#188`).
+    pub fn ensureModelLoadedWithProgress(
+        self: LlmBackend,
+        requested_model: ?[]const u8,
+        prog: ?*progress.RequestProgress,
+    ) ModelOpError!ModelLease {
+        if (self.vtable.ensureModelLoadedWithProgress) |f| {
+            try f(self.ptr, requested_model, prog);
+            return .{ .backend = self, .active = true };
+        }
         const f = self.vtable.ensureModelLoaded orelse return .{ .backend = self, .active = false };
         try f(self.ptr, requested_model);
         return .{ .backend = self, .active = true };
@@ -869,13 +901,13 @@ pub const MultiClientAdapter = if (scheduler.is_multi_client) struct {
     fn prefillDeltaImpl(ptr: *anyopaque, req: GenerateRequest, sink: ?StreamSink) common.Error!common.GenerateStats {
         const self = cast(ptr);
         const delta_sink: ?common.DeltaSink = if (sink) |s| s.asDeltaSink() else null;
-        return self.hub.generate(req.prompt_ids, req.opts, delta_sink, req.session_id, &.{});
+        return self.hub.generateWithProgress(req.prompt_ids, req.opts, delta_sink, req.session_id, &.{}, req.progress);
     }
 
     fn prefillMultimodalImpl(ptr: *anyopaque, req: GenerateRequest, sink: ?StreamSink) common.Error!common.GenerateStats {
         const self = cast(ptr);
         const delta_sink: ?common.DeltaSink = if (sink) |s| s.asDeltaSink() else null;
-        return self.hub.generate(req.prompt_ids, req.opts, delta_sink, req.session_id, req.raw_images);
+        return self.hub.generateWithProgress(req.prompt_ids, req.opts, delta_sink, req.session_id, req.raw_images, req.progress);
     }
 
     fn arbiterImpl(ptr: *anyopaque) ?*vram_arbiter.VramArbiter {
@@ -1106,7 +1138,7 @@ pub const SoloSessionAdapter = if (!scheduler.is_multi_client) struct {
     fn prefillDeltaImpl(ptr: *anyopaque, req: GenerateRequest, sink: ?StreamSink) common.Error!common.GenerateStats {
         const self = cast(ptr);
         const delta_sink: ?common.DeltaSink = if (sink) |s| s.asDeltaSink() else null;
-        return self.sess.generate(req.prompt_ids, req.opts, delta_sink);
+        return self.sess.generateWithProgress(req.prompt_ids, req.opts, delta_sink, req.progress);
     }
 
     fn qwen4TokenizerImpl(ptr: *anyopaque) ?*const tokenizer.Tokenizer {

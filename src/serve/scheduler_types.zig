@@ -15,6 +15,7 @@ const common = @import("common.zig");
 const mm_vision = @import("mm_vision.zig");
 const later = @import("later.zig");
 const loop_detector = @import("loop_detector.zig");
+const progress = @import("progress.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -116,6 +117,8 @@ pub const Config = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?weights.arena.ByteProgressHook = null,
 };
 
 /// Opaque unique identifier assigned to each submitted request.
@@ -191,6 +194,8 @@ pub const Request = struct {
     status: RequestStatus,
     opts: common.GenerateOptions,
     sink: ?common.DeltaSink,
+    /// Optional per-request lifecycle progress tracker (`#188`).
+    progress: ?*progress.RequestProgress = null,
     /// Full token history: `tokens[0 .. prompt_len]` is the prompt; generated
     /// tokens are appended as decoding progresses.
     tokens: std.ArrayList(u32) = .empty,

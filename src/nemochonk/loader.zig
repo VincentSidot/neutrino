@@ -306,6 +306,9 @@ const PipelinedUploader = struct {
     lora_mode: weights.lora.ApplyMode = .auto,
     lora_a_scratch: []f32 = &.{},
     lora_row_scratch: []f32 = &.{},
+    on_bytes: ?cuda.transfer.ByteProgressHook = null,
+    done_bytes: u64 = 0,
+    total_bytes: u64 = 0,
 
     fn init(gpa: Allocator, io: std.Io, loader: *const SafetensorsLoader) Error!PipelinedUploader {
         const pool = try QuantPool.init(gpa, io, 0);
@@ -360,7 +363,9 @@ const PipelinedUploader = struct {
         if (self.n_pending == 0) return;
         for (self.pending[0..self.n_pending]) |p| {
             try cuda.memory.copyHtoDAsync(p.dst, self.bufs[self.slot][p.buf_off .. p.buf_off + p.len], self.copy_stream);
+            self.done_bytes += p.len;
         }
+        if (self.on_bytes) |cb| cb.report(@min(self.done_bytes, self.total_bytes), self.total_bytes);
         try self.evs[self.slot].record(self.copy_stream);
         self.in_flight[self.slot] = true;
         self.slot ^= 1;
@@ -523,6 +528,8 @@ pub const LoadOptions = struct {
     lora_mode: weights.lora.ApplyMode = .auto,
     /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
     g8i8_dir: ?[]const u8 = null,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 fn mmapG8i8Layer(io: std.Io, full_path: []const u8, expected_layer_id: u32) Error![]align(std.heap.page_size_min) const u8 {
@@ -992,6 +999,9 @@ pub const Checkpoint = struct {
 
         var up = try PipelinedUploader.init(gpa, io, &sf);
         defer up.deinit();
+        up.on_bytes = opts.load_progress;
+        up.total_bytes = q8_off + f32_off;
+        if (up.on_bytes) |cb| cb.report(0, up.total_bytes);
         if (lora_tracker != null) {
             up.lora_tracker = &lora_tracker.?;
             up.lora_scale = opts.lora_scale;

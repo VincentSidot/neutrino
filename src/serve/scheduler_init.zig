@@ -92,6 +92,7 @@ pub fn init(
             .path = config.lora_path,
             .scale = config.lora_scale,
             .mode = config.lora_mode,
+            .load_progress = config.load_progress,
         });
         defer gpa.free(main_arena);
         break :blk try engine.Engine(main_layout).init(main_images, main_arena, .{

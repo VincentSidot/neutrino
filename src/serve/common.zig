@@ -37,6 +37,8 @@ pub const LoraLoadOptions = struct {
     path: ?[]const u8 = null,
     scale: f32 = 1.0,
     mode: weights.lora.ApplyMode = .auto,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?weights.arena.ByteProgressHook = null,
 };
 
 /// Stream channel for emitted text deltas.
@@ -767,7 +769,7 @@ pub fn loadWeightsArenaWithLora(
             .a_scratch = a_scratch,
             .row_scratch = row_scratch,
         };
-        try weights.arena.readFromHeaderWithLoraParallel(gpa, io, file, header, Layout.placements, arena, &lctx);
+        try weights.arena.readFromHeaderWithLoraParallelProgress(gpa, io, file, header, Layout.placements, arena, &lctx, lora_opts.load_progress);
         try tracker.verifyAllMatched(MainModel.desc.name);
         const dt_ms = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
         log.info("LoRA ({s}): loadtime-merged {d}/{d} tensors in {d:.1} ms (scale={d:.3}, fmt={s}, 0 MiB extra VRAM)", .{
@@ -779,7 +781,7 @@ pub fn loadWeightsArenaWithLora(
             @tagName(adapter.source_format),
         });
     } else {
-        try weights.arena.readFromHeaderParallel(gpa, io, file, header, Layout.placements, arena);
+        try weights.arena.readFromHeaderWithLoraParallelProgress(gpa, io, file, header, Layout.placements, arena, null, lora_opts.load_progress);
     }
     return arena;
 }

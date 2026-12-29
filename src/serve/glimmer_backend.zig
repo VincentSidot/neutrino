@@ -75,6 +75,8 @@ pub const InitOptions = struct {
     kv_key_ring: ?*l3_cache.KeyRing = null,
     /// Optional per-model `.zon` preset sampling overrides (`#169`).
     sampling_presets: sampling_presets.PresetOverrides = .{},
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 /// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
@@ -128,6 +130,7 @@ pub const GlimmerBackend = struct {
             .lora_path = opts.lora_path,
             .lora_scale = opts.lora_scale,
             .lora_mode = opts.lora_mode,
+            .load_progress = opts.load_progress,
         }, opts.dflash_path, null);
         errdefer adapter.deinit();
 
@@ -354,7 +357,7 @@ pub const GlimmerBackend = struct {
             .force_user_channel_tokens = self.force_user_toks,
             .starts_in_user_channel = starts_user,
             .include_entropy = req.opts.include_entropy,
-            .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
+            .progress = if (req.progress) |rp| rp.asDflashHook() else if (req.live_metrics != null) live_bridge.asHook() else null,
             .cache_namespace_hash = req.opts.cache_namespace_hash,
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,
             .cache_pinned = req.opts.cache_policy == .pin,
@@ -374,15 +377,11 @@ pub const GlimmerBackend = struct {
         };
         defer driver.deinit();
 
-        _ = self.base.queued_requests.fetchAdd(1, .acq_rel);
-        self.base.engine_mu.lockUncancelable(self.base.io);
-        _ = self.base.queued_requests.fetchSub(1, .acq_rel);
-        _ = self.base.active_requests.fetchAdd(1, .acq_rel);
-        self.base.cancel_requested.store(false, .release);
-        defer {
-            _ = self.base.active_requests.fetchSub(1, .acq_rel);
-            self.base.engine_mu.unlock(self.base.io);
+        if (!self.base.acquireEngineSlot(req.progress, req.opts.cancel_flag)) {
+            return .{ .prompt_tokens = @intCast(req.prompt_ids.len), .stop_reason = .cancelled };
         }
+        self.base.cancel_requested.store(false, .release);
+        defer self.base.releaseEngineSlot();
 
         try self.base.context.setCurrent();
 
@@ -397,7 +396,8 @@ pub const GlimmerBackend = struct {
         if (req.raw_images.len > 0) {
             const mp = self.mmproj_path orelse return error.CallbackFailed;
             const est_bytes = vision.GlimmerVisionEncoder.estimateVramBytes(req.raw_images);
-            const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
+            const room_hook = if (req.progress) |rp| rp.asRoomHook() else null;
+            const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
             if (!lease.granted) return error.OutOfMemory;
             vis_lease = lease;
             defer if (vis_lease) |l| {
@@ -414,7 +414,11 @@ pub const GlimmerBackend = struct {
             }
             const ve = &self.vision_enc.?;
             ve.vram_ceiling_bytes = self.base.vram_ceiling_mib << 20;
-            const encoded = ve.encodeBatch(self.base.gpa, req.raw_images, self.adapter.eng.stream, null) catch |err| return switch (err) {
+            const vis_prog: ?vision.VisionProgressHook = if (req.progress) |rp| .{
+                .ctx = rp,
+                .onProgressFn = rp.asVisionHook().onProgressFn,
+            } else null;
+            const encoded = ve.encodeBatchWithProgress(self.base.gpa, req.raw_images, self.adapter.eng.stream, null, vis_prog) catch |err| return switch (err) {
                 error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
                 else => error.CallbackFailed,
             };

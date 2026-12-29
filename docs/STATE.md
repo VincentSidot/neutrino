@@ -233,7 +233,15 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `autoload_on_request`, zero autoload on any `GET`), drop-in `alfred`/rofi/waybar
    router endpoints (`GET /models`, wait-free `GET /slots` live prefill/decode progress,
    Prometheus `GET /metrics?autoload=false&model=...` `llamacpp:*` + `neutrino_*` text
-   with browser HTML content negotiation), Linux `madvise(MADV_DONTNEED)`
+   with browser HTML content negotiation), **per-request SSE progress streaming & multi-request
+   `GET /v1/metrics` telemetry** (`src/serve/progress.zig`, `#188`: opt-in
+   `"stream_options":{"include_progress":true}` on `/v1/chat/completions` & `/v1/completions`
+   emitting `choices: []` + `progress: {stage,done,total,unit,cached,elapsed_ms,stage_ms,tps,detail?}`
+   across `queued|room|load|restore|vision|prefill|decode|save` — emitted only when each stage runs,
+   byte-for-byte unchanged without the option, early-SSE cold model byte-progress & hot-swap `room`,
+   `ProgressDropper` + non-blocking `poll(POLLOUT, 0)` + coalescing `Channel` mailbox isolating slow
+   readers, `GET /v1/metrics` `"requests"` array + oldest-first `"live"` across Qwen4/Glimmer/NemoChonk),
+   Linux `madvise(MADV_DONTNEED)`
    + `posix_fadvise(POSIX_FADV_DONTNEED)` weight page-cache reclamation, and automatic
    `idle_unload_s` LLM release. Verified live on RTX 3090: boots unloaded with all 8
    multimodal auxiliaries ready in **`1.61 s`** (`+263 MiB` shared CUDA ctx, `0 MiB`

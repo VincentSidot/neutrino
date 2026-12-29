@@ -260,6 +260,7 @@ pub fn tryRestoreFromDisk(
 
     const dm = dc.matchLongestForKey(self.disk_seg_hashes_scratch[0..max_segs], key_id_hash);
     if (dm.matched_segments == 0 or dm.matched_tokens <= ram_match_tokens) return false;
+    if (req.progress) |p| p.restoreTokens(0, @intCast(dm.matched_tokens));
 
     const snap_buf = try self.gpa.alloc(u8, lay.disk_snap_bytes);
     defer self.gpa.free(snap_buf);
@@ -291,6 +292,7 @@ pub fn tryRestoreFromDisk(
         };
         const seg_phys = loaded_pages.items[s * disk_cache.segment_pages .. (s + 1) * disk_cache.segment_pages];
         try deserializeDiskBlock(self, seg_phys, seg_buf);
+        if (req.progress) |p| p.restoreTokens(@intCast((s + 1) * disk_cache.segment_tokens), @intCast(dm.matched_tokens));
     }
 
     var snap = try deserializeSnapshot(self, snap_buf);
@@ -347,6 +349,8 @@ pub fn checkpointAndPersist(
     const cur_segs = req.pos / disk_cache.segment_tokens;
 
     if (want_l2_ckpt or want_l3_snap) {
+        const is_end_save = force_l3_snap and req.status == .decoding;
+        if (is_end_save) if (req.progress) |p| p.saveTokens(0, @intCast(req.pos));
         var snap = try slot_ops.saveSlotSnapshot(self, slot);
         if (persist_disk and cur_segs > 0) {
             try persistPrefixToDisk(self, req, req.pos, if (want_l3_snap) &snap else null, force_l3_snap);
@@ -365,6 +369,7 @@ pub fn checkpointAndPersist(
         } else {
             snap.deinit(self.gpa);
         }
+        if (is_end_save) if (req.progress) |p| p.saveTokens(@intCast(req.pos), @intCast(req.pos));
     } else if (persist_disk and cur_segs > req.last_disk_seg) {
         try persistPrefixToDisk(self, req, req.pos, null, false);
     }

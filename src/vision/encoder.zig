@@ -576,7 +576,22 @@ pub const VisionEncoder = struct {
         stream: ?cuda.Stream,
         borrow: ?VramBorrowHook,
     ) Error![]EncodedImage {
+        return self.encodeBatchWithProgress(gpa, io, raw_images, stream, borrow, null);
+    }
+
+    /// Like `encodeBatch`, reporting per-image progress via `on_progress` (`#188`).
+    pub fn encodeBatchWithProgress(
+        self: *VisionEncoder,
+        gpa: Allocator,
+        io: std.Io,
+        raw_images: []const image.RgbImage,
+        stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+        on_progress: ?image.VisionProgressHook,
+    ) Error![]EncodedImage {
         if (raw_images.len == 0) return &.{};
+        const total_imgs: u32 = @intCast(raw_images.len);
+        if (on_progress) |cb| cb.report(0, total_imgs, false);
 
         // 1. CPU preprocess every image first so we know exact max scratch VRAM.
         const preprocs = try gpa.alloc(image.PreprocessedImage, raw_images.len);
@@ -631,6 +646,7 @@ pub const VisionEncoder = struct {
         }
 
         for (preprocs, 0..) |pre, i| {
+            if (on_progress) |cb| cb.report(@intCast(i), total_imgs, false);
             const embd = try self.runOne(gpa, weights_dev, scratch_dev, scratch, pre, stream);
             results[i] = .{
                 .nx = pre.nx,
@@ -639,6 +655,7 @@ pub const VisionEncoder = struct {
                 .embd = embd,
             };
             res_done = i + 1;
+            if (on_progress) |cb| cb.report(@intCast(res_done), total_imgs, false);
         }
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();

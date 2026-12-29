@@ -84,6 +84,17 @@ pub const FileSpan = struct {
     n_bytes: u64,
 };
 
+/// Optional byte-level progress callback for file-to-GPU weight uploads (`#188`).
+pub const ByteProgressHook = struct {
+    ctx: *anyopaque,
+    onBytesFn: *const fn (ctx: *anyopaque, done_bytes: u64, total_bytes: u64) void,
+
+    /// Reports cumulative `done_bytes` uploaded out of `total_bytes`.
+    pub fn report(self: ByteProgressHook, done_bytes: u64, total_bytes: u64) void {
+        self.onBytesFn(self.ctx, done_bytes, total_bytes);
+    }
+};
+
 /// Streams `spans` from `path` into `dev_base` using async double-buffered
 /// `pread` + `cuMemcpyHtoDAsync` overlap on a dedicated non-blocking stream
 /// (`#86`). Total pinned staging memory is capped at `stage_cap_bytes`
@@ -95,11 +106,25 @@ pub fn uploadFileSpans(
     dev_base: driver.DevicePtr,
     stage_cap_bytes: usize,
 ) UploadError!void {
+    return uploadFileSpansWithProgress(io, path, spans, dev_base, stage_cap_bytes, null);
+}
+
+/// Like `uploadFileSpans`, invoking `on_bytes` as chunks upload (`#188`).
+pub fn uploadFileSpansWithProgress(
+    io: std.Io,
+    path: []const u8,
+    spans: []const FileSpan,
+    dev_base: driver.DevicePtr,
+    stage_cap_bytes: usize,
+    on_bytes: ?ByteProgressHook,
+) UploadError!void {
     if (spans.len == 0) return;
 
     var total_bytes: u64 = 0;
     for (spans) |sp| total_bytes += sp.n_bytes;
     if (total_bytes == 0) return;
+    if (on_bytes) |cb| cb.report(0, total_bytes);
+    var done_bytes: u64 = 0;
 
     const file = (if (std.Io.Dir.path.isAbsolute(path))
         std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only })
@@ -126,6 +151,8 @@ pub fn uploadFileSpans(
                 try memory.copyHtoD(dev_base + sp.dev_off + off, stage[0..chunk]);
                 off += chunk;
                 rem -= chunk;
+                done_bytes += chunk;
+                if (on_bytes) |cb| cb.report(done_bytes, total_bytes);
             }
         }
         return;
@@ -219,7 +246,9 @@ pub fn uploadFileSpans(
         if (n_pending > 0) {
             for (pending[0..n_pending]) |p| {
                 try memory.copyHtoDAsync(dev_base + p.dev_off, bufs[slot][p.buf_off .. p.buf_off + p.len], copy_stream);
+                done_bytes += p.len;
             }
+            if (on_bytes) |cb| cb.report(done_bytes, total_bytes);
             try evs[slot].record(copy_stream);
             in_flight[slot] = true;
             slot ^= 1;

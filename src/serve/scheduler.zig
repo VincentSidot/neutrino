@@ -291,23 +291,13 @@ pub fn Scheduler(comptime Spec: type) type {
             return exec;
         }
 
-        /// Ephemerally encodes `raw_images` on GPU (using the 64 MiB host-RAM LRU cache)
-        /// and expands each `<|image_pad|>` marker in `prompt_tokens` into `nx * ny` tokens.
-        pub fn encodeAndSpliceImages(
-            self: *Self,
-            prompt_tokens: []const u32,
-            raw_images: []const vision.RgbImage,
-        ) Error!MultimodalPrompt {
+        /// Ephemerally encodes `raw_images` on GPU and expands `<|image_pad|>` markers.
+        pub fn encodeAndSpliceImages(self: *Self, prompt_tokens: []const u32, raw_images: []const vision.RgbImage) Error!MultimodalPrompt {
             return mm_vision.encodeAndSpliceImages(self, prompt_tokens, raw_images);
         }
 
         /// Submits a pre-tokenized prompt to the scheduler queue.
-        pub fn submit(
-            self: *Self,
-            prompt_tokens: []const u32,
-            opts: session.GenerateOptions,
-            sink: ?session.DeltaSink,
-        ) Error!RequestId {
+        pub fn submit(self: *Self, prompt_tokens: []const u32, opts: session.GenerateOptions, sink: ?session.DeltaSink) Error!RequestId {
             return self.submitMultimodal(prompt_tokens, &.{}, opts, sink);
         }
 
@@ -824,9 +814,11 @@ pub fn Scheduler(comptime Spec: type) type {
                 self.slot_owner[slot] = req.id;
                 req.slot = slot;
                 if (req.swapped_snap) |*snap| {
+                    if (req.progress) |p| p.restoreTokens(0, @intCast(req.pos));
                     try slot_ops.restoreSlotSnapshot(self, slot, snap);
                     snap.deinit(self.gpa);
                     req.swapped_snap = null;
+                    if (req.progress) |p| p.restoreTokens(@intCast(req.pos), @intCast(req.pos));
                 }
                 if (req.pages.items.len > 0) {
                     try slot_ops.uploadPageTable(self, slot, 0, req.pages.items);
@@ -834,9 +826,11 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
                 if (req.pos < req.prompt_len - 1) {
                     req.status = .prefilling;
+                    if (req.progress) |p| p.prefillTokens(0, @intCast(req.prompt_len - 1 - req.pos), req.stats.cached_tokens);
                 } else {
                     if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
                     req.status = .decoding;
+                    if (req.progress) |p| p.decodeTokens(0);
                 }
             }
 
@@ -887,9 +881,11 @@ pub fn Scheduler(comptime Spec: type) type {
 
                 if (req.pos < req.prompt_len - 1) {
                     req.status = .prefilling;
+                    if (req.progress) |p| p.prefillTokens(0, @intCast(req.prompt_len - 1 - req.pos), req.stats.cached_tokens);
                 } else {
                     if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
                     req.status = .decoding;
+                    if (req.progress) |p| p.decodeTokens(0);
                 }
             }
         }
@@ -1084,6 +1080,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             req.pos += chunk;
+            if (req.progress) |p| p.prefillTokens(@intCast(req.pos -| req.stats.cached_tokens), @intCast(prefill_end -| req.stats.cached_tokens), req.stats.cached_tokens);
 
             if (req.opts.cache_policy != .ephemeral) {
                 const want_l2_ckpt = self.radix.max_checkpoint_bytes > 0 and
@@ -1101,6 +1098,7 @@ pub fn Scheduler(comptime Spec: type) type {
             if (req.pos == prefill_end) {
                 req.pending_token = req.tokens.items[prefill_end];
                 req.status = .decoding;
+                if (req.progress) |p| p.decodeTokens(0);
             }
             return @intCast(chunk);
         }
@@ -1354,6 +1352,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             req.stats.completion_tokens += 1;
+            if (req.progress) |p| p.decodeTokens(req.stats.completion_tokens);
             const step_ent = req.last_step_entropy;
             req.last_step_entropy = null;
             if (req.loop_det.push(tok_id, step_ent)) |lm| {

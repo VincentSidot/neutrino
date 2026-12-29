@@ -851,7 +851,9 @@ pub const ServeAdapter = struct {
         } else null;
         var archived_for_disk = false;
         if (!no_disk_cache and !live_hit and !ckpt_hit and store_match_id == null) {
-            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexForKey(prompt_ids, req_vis_hash, image_token_id, kv_key_id) != null) {
+            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexForKey(prompt_ids, req_vis_hash, image_token_id, kv_key_id)) |l3_idx| {
+                const l3_toks: u32 = @intCast(dc.store.entries.items[l3_idx].tokens.len);
+                if (progress) |p| p.onRestore(0, l3_toks);
                 try self.archiveLiveBranch();
                 archived_for_disk = true;
                 store_match_id = try dc.promoteIntoStoreForKey(&self.store, prompt_ids, req_vis_hash, image_token_id, kv_key_id);
@@ -871,15 +873,20 @@ pub const ServeAdapter = struct {
                     }
                     return error.CallbackFailed;
                 };
+                const rest_toks: u32 = @intCast(hit_entry.tokens.len);
+                if (!archived_for_disk) if (progress) |p| p.onRestore(0, rest_toks);
                 try self.restoreFromEntry(hit_entry);
                 cached_len = self.cached_tokens.items.len;
+                if (progress) |p| p.onRestore(@intCast(cached_len), @intCast(cached_len));
             } else if (ckpt_hit) {
+                if (progress) |p| p.onRestore(0, @intCast(ckpt_len));
                 if (live_len > ckpt_len) {
                     try self.archiveLiveBranch();
                 }
                 try self.restorePromptCheckpoint();
                 cached_len = ckpt_len;
                 if (self.dflash) |df| df.onPromptCkptRestore(@intCast(ckpt_len));
+                if (progress) |p| p.onRestore(@intCast(ckpt_len), @intCast(ckpt_len));
             } else {
                 cached_len = live_len;
                 if (self.dflash) |df| df.onLivePrefixHit(@intCast(live_len));
@@ -976,7 +983,14 @@ pub const ServeAdapter = struct {
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
         var persist_on_exit = false;
-        defer if (persist_on_exit) if (self.disk_cache) |dc| dc.saveLiveAdapter(self);
+        defer if (persist_on_exit) if (self.disk_cache) |dc| {
+            if (!self.live_ephemeral and !self.live_no_disk_cache and self.cached_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
+                const n_save: u32 = @intCast(self.cached_tokens.items.len);
+                if (req.progress) |p| p.onSave(0, n_save);
+                dc.saveLiveAdapter(self);
+                if (req.progress) |p| p.onSave(n_save, n_save);
+            }
+        };
         errdefer {
             persist_on_exit = false;
             self.cached_tokens.clearRetainingCapacity();

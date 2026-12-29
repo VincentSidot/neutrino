@@ -151,7 +151,10 @@ pub const GlimmerEngine = struct {
             io,
             gguf_path,
             engine_cfg.vram_ceiling_bytes,
-            .{ .host_token_embd = engine_cfg.host_token_embd },
+            .{
+                .host_token_embd = engine_cfg.host_token_embd,
+                .load_progress = engine_cfg.load_progress,
+            },
         );
         errdefer model_weights.deinit();
 

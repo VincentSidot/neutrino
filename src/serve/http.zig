@@ -532,12 +532,12 @@ fn dispatchRequestFull(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg, media_store);
+        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id, stream_fd, cancel_reg, media_store);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try chat_http.handleCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg);
+        try chat_http.handleCompletions(gpa, io, backend, mstore, config, req, req_id, stream_fd, cancel_reg);
         return;
     }
 

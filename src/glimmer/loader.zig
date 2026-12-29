@@ -38,6 +38,8 @@ pub const LoadOptions = struct {
     /// Keep untied `token_embd.weight` (`~721 MiB`) host-mmap'd instead of uploading to VRAM.
     /// Automatically ignored if `output.weight` is absent (`tied_lm_head`).
     host_token_embd: bool = false,
+    /// Optional byte-level weight-loading progress hook (`#188`).
+    load_progress: ?cuda.transfer.ByteProgressHook = null,
 };
 
 /// One linear weight tensor resident in GPU VRAM.
@@ -162,12 +164,13 @@ pub const GlimmerWeights = struct {
             log.warn("glimmer weights free after upload failure: {t}", .{err});
         };
 
-        try cuda.transfer.uploadFileSpans(
+        try cuda.transfer.uploadFileSpansWithProgress(
             io,
             gguf_path,
             plan.spans,
             arena_ptr,
             cuda.transfer.default_stage_bytes,
+            opts.load_progress,
         );
 
         var host_mmap: ?[]align(std.heap.page_size_min) const u8 = null;

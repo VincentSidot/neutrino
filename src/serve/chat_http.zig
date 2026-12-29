@@ -13,6 +13,7 @@ const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
+const progress = @import("progress.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
@@ -105,6 +106,7 @@ pub fn handleChatCompletions(
     config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
+    stream_fd: std.posix.fd_t,
     cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -138,79 +140,14 @@ pub fn handleChatCompletions(
         return;
     }
 
-    const model_lease = backend.ensureModelLoaded(payload.model) catch |err| {
+    const is_stream = payload.stream orelse false;
+    const include_progress = is_stream and openai.wantsStreamProgress(payload.stream_options);
+
+    // Pre-validate model target before opening an early SSE stream so unknown/unloaded errors return 404/503 JSON.
+    const model_target = backend.checkModelTarget(payload.model) catch |err| {
         try respondModelAcquireError(req, err);
         return;
     };
-    defer model_lease.release();
-
-    // Raw decoded RGB pixel buffers stay on `gpa` because `MultiClientHub.generate`
-    // may transfer ownership of `img.pixels` to the GPU scheduler thread.
-    var raw_images: std.ArrayList(vision.RgbImage) = .empty;
-    defer {
-        for (raw_images.items) |*img| {
-            if (img.pixels.len > 0) img.deinit(gpa);
-        }
-        raw_images.deinit(gpa);
-    }
-
-    var built = openai.buildChatMessagesWithMedia(gpa, io, payload.messages, &raw_images, media_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.MediaNotFound => {
-            try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
-            return;
-        },
-        error.InvalidMediaUri => {
-            try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
-            return;
-        },
-        else => {
-            try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: neutrino://media/<sha256>, base64 PNG, baseline JPEG, BMP, PPM)");
-            return;
-        },
-    };
-    defer built.deinit(gpa);
-
-    if (raw_images.items.len > 0 and !backend.hasVision()) {
-        try transport.respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
-        return;
-    }
-
-    const info = backend.modelInfo();
-    const caps = backend.capabilities();
-    const has_tools = openai.toolsEnabled(payload);
-    const default_effort = info.default_reasoning_effort orelse config.default_reasoning_effort;
-    const effort = openai.resolveReasoningEffort(payload, default_effort);
-
-    const prompt_ids = backend.chatFormat(ra, .{
-        .raw_messages = payload.messages,
-        .messages = built.msgs,
-        .tools = if (has_tools) payload.tools else null,
-        .reasoning_effort = effort,
-        .add_generation_prompt = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ContextExceeded => {
-            try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-            return;
-        },
-        error.InvalidRole => {
-            try transport.respondError(req, .bad_request, "unsupported message role for this chat template");
-            return;
-        },
-        error.UnsupportedTools => {
-            try transport.respondError(req, .bad_request, "tools are not supported by this model's chat template");
-            return;
-        },
-        error.TokenizeFailed => {
-            try transport.respondError(req, .bad_request, "failed to tokenize messages");
-            return;
-        },
-    };
-    if (prompt_ids.len >= info.max_ctx) {
-        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-        return;
-    }
 
     var stop_buf: [openai.max_stop_sequences][]const u8 = undefined;
     const stop_seqs = openai.extractStopSequences(payload.stop, &stop_buf);
@@ -255,11 +192,142 @@ pub fn handleChatCompletions(
         },
     };
 
+    // Raw decoded RGB pixel buffers stay on `gpa` because `MultiClientHub.generate`
+    // may transfer ownership of `img.pixels` to the GPU scheduler thread.
+    var raw_images: std.ArrayList(vision.RgbImage) = .empty;
+    defer {
+        for (raw_images.items) |*img| {
+            if (img.pixels.len > 0) img.deinit(gpa);
+        }
+        raw_images.deinit(gpa);
+    }
+
+    var built = openai.buildChatMessagesWithMedia(gpa, io, payload.messages, &raw_images, media_store) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MediaNotFound => {
+            try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+            return;
+        },
+        error.InvalidMediaUri => {
+            try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+            return;
+        },
+        else => {
+            try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: neutrino://media/<sha256>, base64 PNG, baseline JPEG, BMP, PPM)");
+            return;
+        },
+    };
+    defer built.deinit(gpa);
+
     var local_cancel_flag = std.atomic.Value(bool).init(false);
     var fallback_id_buf: [32]u8 = undefined;
     const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
     const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+
+    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
+    var req_prog = mstore.beginRequest(req_id, null);
+    defer req_prog.deinit();
+
+    // Open SSE early ONLY when `include_progress: true` and the model needs to load/swap (#188).
+    var stream_buf: [4096]u8 = undefined;
+    var bw_storage: ?std.http.BodyWriter = null;
+    var prog_sink: SseProgressSink = .{
+        .gpa = gpa,
+        .io = io,
+        .bw = null,
+        .model = switch (model_target) {
+            .ready => |m| m,
+            .needs_load => |m| m,
+        },
+        .req_id = req_id,
+        .created = created,
+        .is_chat = true,
+        .socket_fd = if (stream_fd >= 0) stream_fd else null,
+        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+    };
+    if (include_progress and model_target == .needs_load) {
+        bw_storage = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
+            },
+        });
+        prog_sink.bw = &bw_storage.?;
+        req_prog.setSink(prog_sink.asSink());
+    }
+    defer req_prog.setSink(null);
+
+    const model_lease = backend.ensureModelLoadedWithProgress(payload.model, &req_prog) catch |err| {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try respondModelAcquireError(req, err);
+        return;
+    };
+    defer model_lease.release();
+
+    if (raw_images.items.len > 0 and !backend.hasVision()) {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, error.VisionNotConfigured) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try transport.respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
+        return;
+    }
+
+    const info = backend.modelInfo();
+    const caps = backend.capabilities();
+    prog_sink.model = info.model_name;
+    const has_tools = openai.toolsEnabled(payload);
+    const default_effort = info.default_reasoning_effort orelse config.default_reasoning_effort;
+    const effort = openai.resolveReasoningEffort(payload, default_effort);
+
+    const prompt_ids = backend.chatFormat(ra, .{
+        .raw_messages = payload.messages,
+        .messages = built.msgs,
+        .tools = if (has_tools) payload.tools else null,
+        .reasoning_effort = effort,
+        .add_generation_prompt = true,
+    }) catch |err| {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ContextExceeded => try transport.respondError(req, .bad_request, "prompt exceeds max_ctx"),
+            error.InvalidRole => try transport.respondError(req, .bad_request, "unsupported message role for this chat template"),
+            error.UnsupportedTools => try transport.respondError(req, .bad_request, "tools are not supported by this model's chat template"),
+            error.TokenizeFailed => try transport.respondError(req, .bad_request, "failed to tokenize messages"),
+        }
+        return;
+    };
+    if (prompt_ids.len >= info.max_ctx) {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, error.ContextExceeded) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 16384,
@@ -304,37 +372,39 @@ pub fn handleChatCompletions(
         .session_id = payload.session_id,
         .raw_images = raw_images.items,
         .live_metrics = mstore,
+        .progress = &req_prog,
     };
-    mstore.beginPrefill(@intCast(prompt_ids.len), 0, metrics.nowMs(io));
-    defer mstore.finishLive();
 
     const use_xml_tool_parser = has_tools and !caps.native_tool_calls;
-    const is_stream = payload.stream orelse false;
-    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
 
     if (is_stream) {
-        var stream_buf: [4096]u8 = undefined;
-        var bw = try req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = .ok,
-                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
-            },
-        });
+        if (bw_storage == null) {
+            bw_storage = try req.respondStreaming(&stream_buf, .{
+                .respond_options = .{
+                    .status = .ok,
+                    .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
+                },
+            });
+        }
+        const bw = &bw_storage.?;
+        if (include_progress) {
+            prog_sink.bw = bw;
+            req_prog.setSink(prog_sink.asSink());
+        }
         // Stack-backed fallback allocator keeps per-token SSE chunk formatting 0-alloc (#77).
         var sse_sfa = transport.StackFallback(2048).init(gpa);
         const sse_alloc = sse_sfa.allocator();
-        const fallback_ms: ?*metrics.MetricsStore = if (caps.max_slots > 1) mstore else null;
         var sse_ctx: SseChatContext = .{
             .gpa = sse_alloc,
-            .bw = &bw,
+            .io = io,
+            .bw = bw,
+            .write_mu = if (include_progress) &prog_sink.write_mu else null,
             .model = info.model_name,
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
             .use_xml_tool_parser = use_xml_tool_parser,
             .tool_parser = tool_call.StreamParser.initWithTools(gpa, use_xml_tool_parser, payload.tools),
-            .fallback_mstore = fallback_ms,
-            .fallback_io = if (fallback_ms != null) io else null,
         };
         defer sse_ctx.scratch.deinit(sse_alloc);
         defer sse_ctx.tool_parser.deinit();
@@ -342,14 +412,16 @@ pub fn handleChatCompletions(
         sse_ctx.writeRoleHeader() catch return;
 
         const stats = backend.generate(gen_req, sse_ctx.asStreamSink()) catch |err| {
+            req_prog.setSink(null);
             log.err("chat stream #{d} failed: {t}", .{ req_id, err });
-            transport.writeSseErrorAndEnd(&bw, err) catch {
+            transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
             };
             return;
         };
         defer if (stats.hidden_state) |h| gpa.free(h);
+        req_prog.setSink(null);
 
         const finish_str = sse_ctx.writeFinal(stats) catch {
             req.head.keep_alive = false;
@@ -362,12 +434,7 @@ pub fn handleChatCompletions(
         logStats("chat", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
     } else {
-        const fallback_ms: ?*metrics.MetricsStore = if (caps.max_slots > 1) mstore else null;
-        var acc: CollectContext = .{
-            .gpa = gpa,
-            .fallback_mstore = fallback_ms,
-            .fallback_io = if (fallback_ms != null) io else null,
-        };
+        var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
@@ -451,6 +518,7 @@ pub fn handleCompletions(
     config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
+    stream_fd: std.posix.fd_t,
     cancel_reg: ?*cancel_registry.CancelRegistry,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     var hdr_policy_buf: [32]u8 = undefined;
@@ -474,32 +542,13 @@ pub fn handleCompletions(
         return;
     };
     const payload = parsed.value;
-    const model_lease = backend.ensureModelLoaded(payload.model) catch |err| {
+    const is_stream = payload.stream orelse false;
+    const include_progress = is_stream and openai.wantsStreamProgress(payload.stream_options);
+
+    const model_target = backend.checkModelTarget(payload.model) catch |err| {
         try respondModelAcquireError(req, err);
         return;
     };
-    defer model_lease.release();
-    const info = backend.modelInfo();
-
-    const prompt_ids = backend.encodeText(ra, payload.prompt, true) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ContextExceeded => {
-            try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-            return;
-        },
-        else => {
-            try transport.respondError(req, .bad_request, "failed to tokenize prompt");
-            return;
-        },
-    };
-    if (prompt_ids.len == 0) {
-        try transport.respondError(req, .bad_request, "prompt must not be empty");
-        return;
-    }
-    if (prompt_ids.len >= info.max_ctx) {
-        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-        return;
-    }
 
     var stop_buf: [openai.max_stop_sequences][]const u8 = undefined;
     const stop_seqs = openai.extractStopSequences(payload.stop, &stop_buf);
@@ -535,6 +584,95 @@ pub fn handleCompletions(
     const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
 
+    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
+    var req_prog = mstore.beginRequest(req_id, null);
+    defer req_prog.deinit();
+
+    var stream_buf: [4096]u8 = undefined;
+    var bw_storage: ?std.http.BodyWriter = null;
+    var prog_sink: SseProgressSink = .{
+        .gpa = gpa,
+        .io = io,
+        .bw = null,
+        .model = switch (model_target) {
+            .ready => |m| m,
+            .needs_load => |m| m,
+        },
+        .req_id = req_id,
+        .created = created,
+        .is_chat = false,
+        .socket_fd = if (stream_fd >= 0) stream_fd else null,
+        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+    };
+    if (include_progress and model_target == .needs_load) {
+        bw_storage = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
+            },
+        });
+        prog_sink.bw = &bw_storage.?;
+        req_prog.setSink(prog_sink.asSink());
+    }
+    defer req_prog.setSink(null);
+
+    const model_lease = backend.ensureModelLoadedWithProgress(payload.model, &req_prog) catch |err| {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try respondModelAcquireError(req, err);
+        return;
+    };
+    defer model_lease.release();
+    const info = backend.modelInfo();
+    prog_sink.model = info.model_name;
+
+    const prompt_ids = backend.encodeText(ra, payload.prompt, true) catch |err| {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ContextExceeded => try transport.respondError(req, .bad_request, "prompt exceeds max_ctx"),
+            else => try transport.respondError(req, .bad_request, "failed to tokenize prompt"),
+        }
+        return;
+    };
+    if (prompt_ids.len == 0) {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, error.EmptyPrompt) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try transport.respondError(req, .bad_request, "prompt must not be empty");
+        return;
+    }
+    if (prompt_ids.len >= info.max_ctx) {
+        req_prog.setSink(null);
+        if (bw_storage) |*ebw| {
+            transport.writeSseErrorAndEnd(ebw, error.ContextExceeded) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        }
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
         .sampling = resolveCompletionSampling(
@@ -564,25 +702,30 @@ pub fn handleCompletions(
         .opts = gen_opts,
         .session_id = payload.session_id,
         .live_metrics = mstore,
+        .progress = &req_prog,
     };
-    mstore.beginPrefill(@intCast(prompt_ids.len), 0, metrics.nowMs(io));
-    defer mstore.finishLive();
-    const is_stream = payload.stream orelse false;
-    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
 
     if (is_stream) {
-        var stream_buf: [4096]u8 = undefined;
-        var bw = try req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = .ok,
-                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
-            },
-        });
+        if (bw_storage == null) {
+            bw_storage = try req.respondStreaming(&stream_buf, .{
+                .respond_options = .{
+                    .status = .ok,
+                    .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
+                },
+            });
+        }
+        const bw = &bw_storage.?;
+        if (include_progress) {
+            prog_sink.bw = bw;
+            req_prog.setSink(prog_sink.asSink());
+        }
         var sse_sfa = transport.StackFallback(2048).init(gpa);
         const sse_alloc = sse_sfa.allocator();
         var sse_ctx: SseCompletionContext = .{
             .gpa = sse_alloc,
-            .bw = &bw,
+            .io = io,
+            .bw = bw,
+            .write_mu = if (include_progress) &prog_sink.write_mu else null,
             .model = info.model_name,
             .req_id = req_id,
             .created = created,
@@ -594,13 +737,15 @@ pub fn handleCompletions(
             .ctx = &sse_ctx,
             .onDeltaFn = SseCompletionContext.onDelta,
         }) catch |err| {
+            req_prog.setSink(null);
             log.err("completion stream #{d} failed: {t}", .{ req_id, err });
-            transport.writeSseErrorAndEnd(&bw, err) catch {
+            transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
             };
             return;
         };
+        req_prog.setSink(null);
 
         sse_ctx.writeFinal(stats) catch {
             req.head.keep_alive = false;
@@ -613,12 +758,7 @@ pub fn handleCompletions(
         logStats("cmpl", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
     } else {
-        const fallback_ms: ?*metrics.MetricsStore = if (backend.capabilities().max_slots > 1) mstore else null;
-        var acc: CollectContext = .{
-            .gpa = gpa,
-            .fallback_mstore = fallback_ms,
-            .fallback_io = if (fallback_ms != null) io else null,
-        };
+        var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
@@ -696,13 +836,71 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.Generat
     );
 }
 
+const SseProgressSink = struct {
+    gpa: Allocator,
+    io: std.Io,
+    bw: ?*std.http.BodyWriter = null,
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    is_chat: bool,
+    socket_fd: ?std.posix.fd_t = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    dropper: progress.ProgressDropper = .{},
+    write_mu: std.Io.Mutex = .init,
+    write_failed: bool = false,
+
+    fn asSink(self: *SseProgressSink) progress.Sink {
+        return .{ .ctx = self, .onProgressFn = onProgress };
+    }
+
+    fn onProgress(raw: *anyopaque, snap: progress.Snapshot) void {
+        const self: *SseProgressSink = @ptrCast(@alignCast(raw));
+        const bw = self.bw orelse return;
+        if (self.write_failed) return;
+        const now = progress.nowMs(self.io);
+        if (!self.dropper.shouldEmit(snap.stage, now, self.socket_fd)) return;
+
+        var sfa = transport.StackFallback(512).init(self.gpa);
+        const a = sfa.allocator();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        const fmt_res = if (self.is_chat)
+            progress.formatChatProgressSseChunk(a, &buf, self.model, self.req_id, self.created, snap)
+        else
+            progress.formatCompletionProgressSseChunk(a, &buf, self.model, self.req_id, self.created, snap);
+        fmt_res catch return;
+
+        self.write_mu.lockUncancelable(self.io);
+        defer self.write_mu.unlock(self.io);
+        if (self.write_failed) return;
+        const t0 = progress.nowMs(self.io);
+        bw.writer.writeAll(buf.items) catch {
+            self.write_failed = true;
+            if (self.cancel_flag) |cf| cf.store(true, .release);
+            return;
+        };
+        bw.writer.flush() catch {
+            self.write_failed = true;
+            if (self.cancel_flag) |cf| cf.store(true, .release);
+            return;
+        };
+        bw.flush() catch {
+            self.write_failed = true;
+            if (self.cancel_flag) |cf| cf.store(true, .release);
+            return;
+        };
+        const t1 = progress.nowMs(self.io);
+        const write_ms: u64 = if (t1 > t0) @intCast(t1 - t0) else 0;
+        self.dropper.recordEmit(snap.stage, now, write_ms);
+    }
+};
+
 const CollectContext = struct {
     gpa: Allocator,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     native_calls: std.ArrayList(tool_call.ToolCall) = .empty,
-    fallback_mstore: ?*metrics.MetricsStore = null,
-    fallback_io: ?std.Io = null,
 
     fn deinit(self: *CollectContext) void {
         self.content.deinit(self.gpa);
@@ -721,9 +919,6 @@ const CollectContext = struct {
 
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *CollectContext = @ptrCast(@alignCast(ctx));
-        if (self.fallback_mstore) |ms| {
-            if (self.fallback_io) |io| ms.noteFallbackDecodeDelta(metrics.nowMs(io));
-        }
         switch (kind) {
             .content => try self.content.appendSlice(self.gpa, text),
             .reasoning => try self.reasoning.appendSlice(self.gpa, text),
@@ -791,7 +986,9 @@ pub fn formatChatFinalSseChunk(
 
 const SseChatContext = struct {
     gpa: Allocator,
+    io: std.Io,
     bw: *std.http.BodyWriter,
+    write_mu: ?*std.Io.Mutex = null,
     model: []const u8,
     req_id: u64,
     created: i64,
@@ -799,8 +996,6 @@ const SseChatContext = struct {
     use_xml_tool_parser: bool,
     tool_parser: tool_call.StreamParser,
     native_tool_calls: u32 = 0,
-    fallback_mstore: ?*metrics.MetricsStore = null,
-    fallback_io: ?std.Io = null,
 
     fn asStreamSink(self: *SseChatContext) llm_backend.StreamSink {
         return .{
@@ -812,6 +1007,14 @@ const SseChatContext = struct {
 
     fn totalToolCalls(self: *const SseChatContext) u32 {
         return self.tool_parser.call_count + self.native_tool_calls;
+    }
+
+    fn writeAndFlush(self: *SseChatContext, bytes: []const u8) std.Io.Writer.Error!void {
+        if (self.write_mu) |mu| mu.lockUncancelable(self.io);
+        defer if (self.write_mu) |mu| mu.unlock(self.io);
+        try self.bw.writer.writeAll(bytes);
+        try self.bw.writer.flush();
+        try self.bw.flush();
     }
 
     fn writeRoleHeader(self: *SseChatContext) (Allocator.Error || std.Io.Writer.Error)!void {
@@ -826,25 +1029,19 @@ const SseChatContext = struct {
             self.gpa,
             ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
         );
-        try self.bw.writer.writeAll(self.scratch.items);
-        try self.bw.writer.flush();
-        try self.bw.flush();
+        try self.writeAndFlush(self.scratch.items);
     }
 
     fn emitTextChunk(self: *SseChatContext, text: []const u8) anyerror!void {
         self.scratch.clearRetainingCapacity();
         try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .content, text);
-        try self.bw.writer.writeAll(self.scratch.items);
-        try self.bw.writer.flush();
-        try self.bw.flush();
+        try self.writeAndFlush(self.scratch.items);
     }
 
     fn emitToolCallChunk(self: *SseChatContext, index: u32, call: *const tool_call.ToolCall) anyerror!void {
         self.scratch.clearRetainingCapacity();
         try openai.formatChatToolCallSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, index, call);
-        try self.bw.writer.writeAll(self.scratch.items);
-        try self.bw.writer.flush();
-        try self.bw.flush();
+        try self.writeAndFlush(self.scratch.items);
     }
 
     fn onNativeToolCall(ctx: *anyopaque, index: u32, call: *const tool_call.ToolCall) common.Error!void {
@@ -858,16 +1055,11 @@ const SseChatContext = struct {
 
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *SseChatContext = @ptrCast(@alignCast(ctx));
-        if (self.fallback_mstore) |ms| {
-            if (self.fallback_io) |io| ms.noteFallbackDecodeDelta(metrics.nowMs(io));
-        }
         switch (kind) {
             .reasoning => {
                 self.scratch.clearRetainingCapacity();
                 try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .reasoning, text);
-                self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
-                self.bw.writer.flush() catch return error.CallbackFailed;
-                self.bw.flush() catch return error.CallbackFailed;
+                self.writeAndFlush(self.scratch.items) catch return error.CallbackFailed;
             },
             .content => {
                 if (self.use_xml_tool_parser) {
@@ -900,20 +1092,28 @@ const SseChatContext = struct {
             stats.finish_reason.asStr();
         self.scratch.clearRetainingCapacity();
         try formatChatFinalSseChunk(self.gpa, &self.scratch, self.model, self.req_id, self.created, finish_str, stats);
-        try self.bw.writer.writeAll(self.scratch.items);
-        try self.bw.writer.flush();
-        try self.bw.flush();
+        try self.writeAndFlush(self.scratch.items);
         return finish_str;
     }
 };
 
 const SseCompletionContext = struct {
     gpa: Allocator,
+    io: std.Io,
     bw: *std.http.BodyWriter,
+    write_mu: ?*std.Io.Mutex = null,
     model: []const u8,
     req_id: u64,
     created: i64,
     scratch: std.ArrayList(u8),
+
+    fn writeAndFlush(self: *SseCompletionContext, bytes: []const u8) std.Io.Writer.Error!void {
+        if (self.write_mu) |mu| mu.lockUncancelable(self.io);
+        defer if (self.write_mu) |mu| mu.unlock(self.io);
+        try self.bw.writer.writeAll(bytes);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+    }
 
     fn onDelta(ctx: *anyopaque, _: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *SseCompletionContext = @ptrCast(@alignCast(ctx));
@@ -927,9 +1127,7 @@ const SseCompletionContext = struct {
         try self.scratch.appendSlice(self.gpa, ",\"choices\":[{\"index\":0,\"text\":");
         try openai.appendJsonString(self.gpa, &self.scratch, text);
         try self.scratch.appendSlice(self.gpa, ",\"finish_reason\":null}]}\n\n");
-        self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
-        self.bw.writer.flush() catch return error.CallbackFailed;
-        self.bw.flush() catch return error.CallbackFailed;
+        self.writeAndFlush(self.scratch.items) catch return error.CallbackFailed;
     }
 
     fn writeFinal(self: *SseCompletionContext, stats: common.GenerateStats) (Allocator.Error || std.Io.Writer.Error)!void {
@@ -958,9 +1156,7 @@ const SseCompletionContext = struct {
                 stats.tok_per_sec,
             },
         );
-        try self.bw.writer.writeAll(self.scratch.items);
-        try self.bw.writer.flush();
-        try self.bw.flush();
+        try self.writeAndFlush(self.scratch.items);
     }
 };
 

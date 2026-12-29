@@ -15,6 +15,7 @@ const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
+const progress = @import("progress.zig");
 const asd = @import("asd.zig");
 const common = @import("common.zig");
 const prefix_cache = @import("prefix_cache.zig");
@@ -393,6 +394,17 @@ pub fn Session(comptime Spec: type) type {
             opts: GenerateOptions,
             sink: ?DeltaSink,
         ) Error!GenerateStats {
+            return self.generateWithProgress(prompt_ids, opts, sink, null);
+        }
+
+        /// Like `generate`, reporting `restore`/`prefill`/`decode`/`save` stages into `req_prog` (`#188`).
+        pub fn generateWithProgress(
+            self: *Self,
+            prompt_ids: []const u32,
+            opts: GenerateOptions,
+            sink: ?DeltaSink,
+            req_prog: ?*progress.RequestProgress,
+        ) Error!GenerateStats {
             if (prompt_ids.len == 0) return error.EmptyPrompt;
             const max_ctx: usize = main_model.limits.max_ctx;
             if (prompt_ids.len >= max_ctx) return error.ContextExceeded;
@@ -412,7 +424,7 @@ pub fn Session(comptime Spec: type) type {
 
             @memcpy(self.history[0..prompt_ids.len], prompt_ids);
             var cached_len: usize = 0;
-            var cur_tok = try self.prefill(prompt_ids, &samp, opts.sampling, &cached_len);
+            var cur_tok = try self.prefillWithProgress(prompt_ids, &samp, opts.sampling, &cached_len, req_prog);
 
             const ttft_ns: u64 = @intCast(t_req_start.untilNow(self.io, .awake).toNanoseconds());
             const t_dec_start = std.Io.Timestamp.now(self.io, .awake);
@@ -443,12 +455,14 @@ pub fn Session(comptime Spec: type) type {
             }
 
             // Emit the first token predicted by prefill.
+            if (req_prog) |p| p.decodeTokens(0);
             if (try self.handleEmittedToken(cur_tok, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink)) {
                 try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
                 stats.finish_reason = .stop;
                 return stats;
             }
             stats.completion_tokens = 1;
+            if (req_prog) |p| p.decodeTokens(1);
             if (stats.completion_tokens >= max_gen) {
                 try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
                 stats.finish_reason = .length;
@@ -663,6 +677,7 @@ pub fn Session(comptime Spec: type) type {
                         stopped = true;
                     } else {
                         stats.completion_tokens += 1;
+                        if (req_prog) |p| p.decodeTokens(stats.completion_tokens);
                         if (stats.completion_tokens >= max_gen) {
                             stats.finish_reason = .length;
                             stopped = true;
@@ -733,7 +748,9 @@ pub fn Session(comptime Spec: type) type {
             self.live_tokens.clearRetainingCapacity();
             try self.live_tokens.appendSlice(self.gpa, self.history[0..live_len]);
             if (self.prefix_cache.max_bytes > 0 and live_len >= prompt_ids.len + 16) {
+                if (req_prog) |p| p.saveTokens(0, @intCast(live_len));
                 self.saveCheckpoint(self.live_tokens.items) catch |err| log.warn("saveCheckpoint end-of-turn failed: {t}", .{err});
+                if (req_prog) |p| p.saveTokens(@intCast(live_len), @intCast(live_len));
             }
 
             try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
@@ -1118,6 +1135,17 @@ pub fn Session(comptime Spec: type) type {
             sampling: sampler.Params,
             out_cached: *usize,
         ) Error!u32 {
+            return self.prefillWithProgress(prompt, samp, sampling, out_cached, null);
+        }
+
+        fn prefillWithProgress(
+            self: *Self,
+            prompt: []const u32,
+            samp: *sampler.Sampler,
+            sampling: sampler.Params,
+            out_cached: *usize,
+            req_prog: ?*progress.RequestProgress,
+        ) Error!u32 {
             const max_reuse = prompt.len - 1;
             const live_lcp = longestCommonPrefix(self.live_tokens.items, prompt, max_reuse);
             var start_pos: usize = 0;
@@ -1128,6 +1156,7 @@ pub fn Session(comptime Spec: type) type {
                 if (self.prefill_gpu) |*pf| try pf.setPosition(@intCast(start_pos));
             } else if (self.prefix_cache.longestCheckpoint(prompt, max_reuse)) |hit| {
                 // Tier 2: Radix checkpoint hit (restore GDN/conv ~2.6 ms; skip KV copy if on live lineage!).
+                if (req_prog) |p| p.restoreTokens(0, @intCast(hit.len));
                 const ckpt = self.prefix_cache.getCheckpoint(hit.node_id).?;
                 try self.restoreRecurrent(ckpt.recurrent, hit.len);
                 if (hit.len > live_lcp) {
@@ -1138,6 +1167,7 @@ pub fn Session(comptime Spec: type) type {
                 try self.main_gpu.setPosition(@intCast(start_pos));
                 if (self.prefill_gpu) |*pf| try pf.setPosition(@intCast(start_pos));
                 if (self.mtp_gpu) |*mtp| try mtp.setPosition(@intCast(start_pos));
+                if (req_prog) |p| p.restoreTokens(@intCast(hit.len), @intCast(hit.len));
             } else {
                 // Tier 3: Cold prefill from token 0.
                 try self.main_gpu.reset();
@@ -1149,6 +1179,8 @@ pub fn Session(comptime Spec: type) type {
             }
 
             out_cached.* = start_pos;
+            const total_new: u32 = @intCast(prompt.len - start_pos);
+            if (req_prog) |p| p.prefillTokens(0, total_new, @intCast(start_pos));
             const greedy = sampling.isGreedy();
             var pos: usize = start_pos;
 
@@ -1159,6 +1191,7 @@ pub fn Session(comptime Spec: type) type {
                     while (prompt.len - pos > sz) {
                         try self.runPrefillChunk(pf, prompt, pos, sz);
                         pos += sz;
+                        if (req_prog) |p| p.prefillTokens(@intCast(pos - start_pos), total_new, @intCast(start_pos));
                     }
                 }
                 if (pos > start_pos) try self.main_gpu.setPosition(@intCast(pos));
@@ -1205,6 +1238,7 @@ pub fn Session(comptime Spec: type) type {
                     try mtp.wait();
                 }
                 pos += chunk;
+                if (req_prog) |p| p.prefillTokens(@intCast(pos - start_pos), total_new, @intCast(start_pos));
             }
             self.live_tokens.clearRetainingCapacity();
             try self.live_tokens.appendSlice(self.gpa, prompt);

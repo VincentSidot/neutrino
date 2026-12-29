@@ -96,13 +96,17 @@ pub const SampleHook = struct {
     }
 };
 
-/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`, `#162`).
+/// Live request phase progress callbacks forwarded into `MetricsStore` / per-request SSE (`#134`, `#162`, `#188`).
 pub const ProgressHook = struct {
     ctx: *anyopaque,
     onPrefillStartFn: *const fn (ctx: *anyopaque, total_new: u32, cached: u32) void,
     onPrefillChunkFn: *const fn (ctx: *anyopaque, done: u32, total: u32) void,
     onDecodeStartFn: *const fn (ctx: *anyopaque) void,
     onDecodeTokenFn: *const fn (ctx: *anyopaque, generated: u32) void,
+    /// Optional callback when KV/recurrent cache is restored from RAM or disk (`#188`).
+    onRestoreFn: ?*const fn (ctx: *anyopaque, done: u32, total: u32) void = null,
+    /// Optional callback when KV/recurrent cache persistence delays completion after the last token (`#188`).
+    onSaveFn: ?*const fn (ctx: *anyopaque, done: u32, total: u32) void = null,
 
     /// Reports start of delta prefill.
     pub fn onPrefillStart(self: ProgressHook, total_new: u32, cached: u32) void {
@@ -122,6 +126,16 @@ pub const ProgressHook = struct {
     /// Reports cumulative generated completion tokens.
     pub fn onDecodeToken(self: ProgressHook, generated: u32) void {
         self.onDecodeTokenFn(self.ctx, generated);
+    }
+
+    /// Reports cache restore progress from RAM or disk (`done` out of `total` tokens).
+    pub fn onRestore(self: ProgressHook, done: u32, total: u32) void {
+        if (self.onRestoreFn) |f| f(self.ctx, done, total);
+    }
+
+    /// Reports post-decode cache save progress (`done` out of `total` tokens).
+    pub fn onSave(self: ProgressHook, done: u32, total: u32) void {
+        if (self.onSaveFn) |f| f(self.ctx, done, total);
     }
 };
 

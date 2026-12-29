@@ -5,6 +5,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const page_cache = @import("page_cache.zig");
 const common = @import("common.zig");
+const decode_policy = @import("decode_policy.zig");
 const solo_spec = @import("solo_spec.zig");
 const types = @import("scheduler_types.zig");
 
@@ -77,12 +78,12 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         try self.main_gpu.enqueue(.phases_graph);
 
         var next_tok: u32 = 0;
-        const vocab: @import("decode_policy.zig").VocabView = .{ .slice = self.tok.vocab };
-        if (req.opts.sampling.isGreedy() and !req.policy.needsHostLogits(req.thinking.in_thinking)) {
+        const vocab: decode_policy.VocabView = .{ .slice = self.tok.vocab };
+        if (req.opts.sampling.isGreedy() and !req.policy.blocksSpeculation(req.thinking.in_thinking)) {
             var top1: [2]u32 = undefined;
             try self.main_gpu.readInts("top1", &top1);
             next_tok = top1[0];
-            if (req.policy.blocksTop1(next_tok, req.thinking.in_thinking)) {
+            if (req.policy.blocksTop1(next_tok, vocab, req.thinking.in_thinking)) {
                 try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
                 const sampled = req.policy.sampleLogits(self.logits_batch[0..vocab_size], req.pos, vocab, req.thinking.in_thinking);
                 next_tok = sampled.token;
@@ -132,13 +133,16 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         common.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, lookup_max_k, pass_tokens[1..])
     else
         0;
-    // Never draft tokens past a stop token (#46).
+    // Never draft tokens past a stop token (#46) or disallowed JSON schema token (#197).
     if (lookup_k > 0) {
         for (0..lookup_k) |li| {
             if (self.tok.isStopToken(pass_tokens[1 + li])) {
                 lookup_k = @intCast(li + 1);
                 break;
             }
+        }
+        if (req.policy.needsHostLogits(req.thinking.in_thinking)) {
+            lookup_k = solo_spec.trimDraftsOnly(self, req, pass_tokens[1..], lookup_k);
         }
     }
 
@@ -159,41 +163,59 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
             self.solo_mtp_pending_from_main = false;
         }
     } else {
+        const need_json_filter = req.policy.needsHostLogits(req.thinking.in_thinking);
+        const vocab: decode_policy.VocabView = .{ .slice = self.tok.vocab };
         var d_in: u32 = req.pending_token;
         var d0_rows: u32 = 1;
         var d0_toks: [max_rows]u32 = undefined;
-        for (0..mtp_max_k) |d_idx| {
-            if (d_idx == 0) {
-                d0_rows = self.solo_mtp_pending + 1;
-                for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
-                d0_toks[self.solo_mtp_pending] = req.pending_token;
-                const h_src = if (self.solo_mtp_pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
-                try mtp.setStepAsync(self.solo_mtp_pos - self.solo_mtp_pending, d0_rows);
-                try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
-                try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp.stream);
-                self.solo_mtp_pending = 0;
-                self.solo_mtp_pending_from_main = false;
-            } else {
-                // Draft 1 reads the last row (`d0_rows - 1`) of `draft_0`'s multi-row
-                // catch-up output, matching `session.zig` (#58).
-                const h_src = if (d_idx == 1) mtp.registerPtr("res_hc", d0_rows - 1) else mtp.registerPtr("res_hc", 0);
-                try mtp.setStepAsync(self.solo_mtp_pos + @as(u32, @intCast(d_idx)), 1);
-                try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
-                try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp.stream);
+        {
+            if (need_json_filter) req.policy.specBegin();
+            defer if (need_json_filter) req.policy.specEnd();
+            var sim_thinking = req.thinking.in_thinking;
+            for (0..mtp_max_k) |d_idx| {
+                if (d_idx == 0) {
+                    d0_rows = self.solo_mtp_pending + 1;
+                    for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
+                    d0_toks[self.solo_mtp_pending] = req.pending_token;
+                    const h_src = if (self.solo_mtp_pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
+                    try mtp.setStepAsync(self.solo_mtp_pos - self.solo_mtp_pending, d0_rows);
+                    try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
+                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp.stream);
+                    self.solo_mtp_pending = 0;
+                    self.solo_mtp_pending_from_main = false;
+                } else {
+                    // Draft 1 reads the last row (`d0_rows - 1`) of `draft_0`'s multi-row
+                    // catch-up output, matching `session.zig` (#58).
+                    const h_src = if (d_idx == 1) mtp.registerPtr("res_hc", d0_rows - 1) else mtp.registerPtr("res_hc", 0);
+                    try mtp.setStepAsync(self.solo_mtp_pos + @as(u32, @intCast(d_idx)), 1);
+                    try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
+                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp.stream);
+                }
+                try mtp.enqueue(.phases_graph);
+                var mtp_top1: [2]u32 = undefined;
+                try mtp.readInts("top1", &mtp_top1);
+                const draft_tok = mtp_top1[0];
+                const margin: f32 = @bitCast(mtp_top1[1]);
+                if (need_json_filter and !req.policy.allowsToken(draft_tok, vocab, sim_thinking)) break;
+                pass_tokens[1 + d_idx] = draft_tok;
+                d_in = draft_tok;
+                actual_k += 1;
+                if (need_json_filter) {
+                    const prev_t = sim_thinking;
+                    const next_t = solo_spec.advanceThinking(sim_thinking, draft_tok, self.tok.think_start_id, self.tok.think_end_id);
+                    req.policy.specAdvance(draft_tok, vocab, prev_t);
+                    sim_thinking = next_t;
+                    if (req.policy.triggersMtpBoundary(draft_tok, prev_t, next_t) or req.policy.blocksSpeculation(next_t)) break;
+                }
+                // Stop drafting once a stop token is proposed (#46).
+                if (self.tok.isStopToken(draft_tok)) break;
+                if (req.opts.margin_thresh) |thresh| {
+                    if (margin < thresh) break;
+                }
             }
-            try mtp.enqueue(.phases_graph);
-            var mtp_top1: [2]u32 = undefined;
-            try mtp.readInts("top1", &mtp_top1);
-            const draft_tok = mtp_top1[0];
-            const margin: f32 = @bitCast(mtp_top1[1]);
-            pass_tokens[1 + d_idx] = draft_tok;
-            d_in = draft_tok;
-            actual_k += 1;
-            // Stop drafting once a stop token is proposed (#46).
-            if (self.tok.isStopToken(draft_tok)) break;
-            if (req.opts.margin_thresh) |thresh| {
-                if (margin < thresh) break;
-            }
+        }
+        if (actual_k == 0 and need_json_filter) {
+            actual_k = solo_spec.encodeForcedTokens(self, req, req.thinking.in_thinking, pass_tokens[1 .. 1 + mtp_max_k]);
         }
     }
 

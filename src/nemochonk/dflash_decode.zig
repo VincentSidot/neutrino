@@ -459,9 +459,10 @@ pub const DFlashDrafter = struct {
             } else {
                 k_draft = thinking.maxDraftTokens(k_draft);
             }
+            const max_k = k_draft;
             if (k_draft > 0) {
                 if (params.sampler) |hook| {
-                    if (hook.needsHostLogits(thinking.in_thinking)) k_draft = 0;
+                    if (hook.blocksSpeculation(thinking.in_thinking)) k_draft = 0;
                 }
             }
 
@@ -522,6 +523,18 @@ pub const DFlashDrafter = struct {
                         gd.ids[0] = drafts[s];
                         gd.probs[0] = 1.0;
                         draft_dists[s] = gd;
+                    }
+                }
+                if (params.sampler) |hook| {
+                    if (hook.needsHostLogits(thinking.in_thinking)) {
+                        k_draft = serve_hooks.trimDraftsForHook(
+                            hook,
+                            thinking.*,
+                            &drafts,
+                            &draft_dists,
+                            k_draft,
+                            max_k,
+                        );
                     }
                 }
             } else if (has_pending_taps) {

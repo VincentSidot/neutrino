@@ -32,6 +32,12 @@ pub const SampleHook = struct {
     verifyDraftFullFn: ?*const fn (ctx: *anyopaque, draft: *const DraftDist, logits: []f32, pos: usize, in_thinking: bool) VerifyOutcome = null,
     needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
     blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
+    blocksSpeculationFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
+    allowsTokenFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool = null,
+    specBeginFn: ?*const fn (ctx: *anyopaque) void = null,
+    specAdvanceFn: ?*const fn (ctx: *anyopaque, tok_id: u32, was_in_thinking: bool) void = null,
+    specEndFn: ?*const fn (ctx: *anyopaque) void = null,
+    forcedTokensFn: ?*const fn (ctx: *anyopaque, in_thinking: bool, out: []u32) usize = null,
     triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, prev_thinking: bool, next_thinking: bool) bool = null,
     onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
     pieceFn: ?*const fn (ctx: *anyopaque, tok_id: u32) []const u8 = null,
@@ -76,6 +82,39 @@ pub const SampleHook = struct {
     pub fn blocksTop1(self: SampleHook, top1_tok: u32, in_thinking: bool) bool {
         if (self.blocksTop1Fn) |f| return f(self.ctx, top1_tok, in_thinking);
         return false;
+    }
+
+    /// True when speculative drafting must pause (defaults to `needsHostLogits` when unset, `#197`).
+    pub fn blocksSpeculation(self: SampleHook, in_thinking: bool) bool {
+        if (self.blocksSpeculationFn) |f| return f(self.ctx, in_thinking);
+        return self.needsHostLogits(in_thinking);
+    }
+
+    /// True when candidate `tok_id` is permitted by active constraints (`!blocksTop1` fallback, `#197`).
+    pub fn allowsToken(self: SampleHook, tok_id: u32, in_thinking: bool) bool {
+        if (self.allowsTokenFn) |f| return f(self.ctx, tok_id, in_thinking);
+        return !self.blocksTop1(tok_id, in_thinking);
+    }
+
+    /// Snapshots stateful mask automata before speculative draft trimming or multi-slot verify (`#197`).
+    pub fn specBegin(self: SampleHook) void {
+        if (self.specBeginFn) |f| f(self.ctx);
+    }
+
+    /// Advances speculative mask state across an accepted/drafted token (`#197`).
+    pub fn specAdvance(self: SampleHook, tok_id: u32, was_in_thinking: bool) void {
+        if (self.specAdvanceFn) |f| f(self.ctx, tok_id, was_in_thinking);
+    }
+
+    /// Restores stateful mask automata saved by `specBegin` (`#197`).
+    pub fn specEnd(self: SampleHook) void {
+        if (self.specEndFn) |f| f(self.ctx);
+    }
+
+    /// Encodes deterministic forced tokens (e.g. JSON schema boilerplate) into `out` (`#197`).
+    pub fn forcedTokens(self: SampleHook, in_thinking: bool, out: []u32) usize {
+        if (self.forcedTokensFn) |f| return f(self.ctx, in_thinking, out);
+        return 0;
     }
 
     /// True when committing `tok_id` crosses a constrained mask boundary requiring `k_draft = 0` next step.

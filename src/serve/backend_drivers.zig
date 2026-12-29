@@ -74,6 +74,12 @@ pub fn GenericSamplerBridge(comptime TokType: type, comptime Traits: type) type 
                 .verifyDraftFullFn = verifyDraftFullFn,
                 .needsHostLogitsFn = needsHostLogitsFn,
                 .blocksTop1Fn = blocksTop1Fn,
+                .blocksSpeculationFn = blocksSpeculationFn,
+                .allowsTokenFn = allowsTokenFn,
+                .specBeginFn = specBeginFn,
+                .specAdvanceFn = specAdvanceFn,
+                .specEndFn = specEndFn,
+                .forcedTokensFn = if (comptime @hasDecl(Traits, "encodeForced")) forcedTokensFn else null,
                 .triggersBoundaryFn = triggersBoundaryFn,
                 .onCommittedFn = onCommittedFn,
                 .pieceFn = if (Traits.supports_piece) pieceFn else null,
@@ -97,7 +103,7 @@ pub fn GenericSamplerBridge(comptime TokType: type, comptime Traits: type) type 
             in_thinking: bool,
         ) ?dflash.serve_hooks.VerifyOutcome {
             const s = castSelf(ctx);
-            const r = s.policy.verifyDraftDistTopK(draft, ids, vals, pos, in_thinking) orelse return null;
+            const r = s.policy.verifyDraftDistTopK(draft, ids, vals, pos, Traits.vocabView(s.tok), in_thinking) orelse return null;
             if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
             return .{ .accepted = r.accepted, .token = r.token, .entropy = r.entropy };
         }
@@ -117,7 +123,7 @@ pub fn GenericSamplerBridge(comptime TokType: type, comptime Traits: type) type 
 
         fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?dflash.serve_hooks.SampleOutcome {
             const s = castSelf(ctx);
-            const r = s.policy.sampleTopK(ids, vals, pos, in_thinking) orelse return null;
+            const r = s.policy.sampleTopK(ids, vals, pos, Traits.vocabView(s.tok), in_thinking) orelse return null;
             if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
             return .{ .token = r.token, .entropy = r.entropy };
         }
@@ -134,7 +140,50 @@ pub fn GenericSamplerBridge(comptime TokType: type, comptime Traits: type) type 
         }
 
         fn blocksTop1Fn(ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool {
-            return castSelf(ctx).policy.blocksTop1(top1_tok, in_thinking);
+            const s = castSelf(ctx);
+            return s.policy.blocksTop1(top1_tok, Traits.vocabView(s.tok), in_thinking);
+        }
+
+        fn blocksSpeculationFn(ctx: *anyopaque, in_thinking: bool) bool {
+            return castSelf(ctx).policy.blocksSpeculation(in_thinking);
+        }
+
+        fn allowsTokenFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool {
+            const s = castSelf(ctx);
+            return s.policy.allowsToken(tok_id, Traits.vocabView(s.tok), in_thinking);
+        }
+
+        fn specBeginFn(ctx: *anyopaque) void {
+            castSelf(ctx).policy.specBegin();
+        }
+
+        fn specAdvanceFn(ctx: *anyopaque, tok_id: u32, was_in_thinking: bool) void {
+            const s = castSelf(ctx);
+            s.policy.specAdvance(tok_id, Traits.vocabView(s.tok), was_in_thinking);
+        }
+
+        fn specEndFn(ctx: *anyopaque) void {
+            castSelf(ctx).policy.specEnd();
+        }
+
+        fn forcedTokensFn(ctx: *anyopaque, in_thinking: bool, out: []u32) usize {
+            const s = castSelf(ctx);
+            if (out.len == 0) return 0;
+            var byte_buf: [64]u8 = undefined;
+            const n_bytes = s.policy.forcedBytes(in_thinking, &byte_buf);
+            if (n_bytes == 0) return 0;
+            const n_toks = Traits.encodeForced(s.tok, byte_buf[0..n_bytes], out);
+            if (n_toks == 0) return 0;
+            const vocab = Traits.vocabView(s.tok);
+            s.policy.specBegin();
+            defer s.policy.specEnd();
+            var valid: usize = 0;
+            for (out[0..n_toks]) |tid| {
+                if (!s.policy.allowsToken(tid, vocab, in_thinking)) break;
+                s.policy.specAdvance(tid, vocab, in_thinking);
+                valid += 1;
+            }
+            return valid;
         }
 
         fn triggersBoundaryFn(ctx: *anyopaque, tok_id: u32, prev_t: bool, next_t: bool) bool {

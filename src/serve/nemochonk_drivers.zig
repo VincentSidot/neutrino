@@ -30,6 +30,19 @@ const tekken_sampler_traits = struct {
     pub fn piece(tok: *const TekkenTokenizer, tid: u32) []const u8 {
         return tok.piece(tid);
     }
+
+    /// Encodes deterministic forced JSON bytes into `out` via stack FBA (zero heap allocs, `#197`).
+    pub fn encodeForced(tok: *const TekkenTokenizer, bytes: []const u8, out: []u32) usize {
+        if (bytes.len == 0 or out.len == 0) return 0;
+        var fba_buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(fba.allocator());
+        tok.encodeInto(fba.allocator(), bytes, &ids) catch return 0;
+        const n = @min(ids.items.len, out.len);
+        @memcpy(out[0..n], ids.items[0..n]);
+        return n;
+    }
 };
 
 /// Thin `SampleHook` bridge forwarding NemoChonk sampling & masking to shared `DecodePolicy` (`#130`, `#143`, `#162`).

@@ -86,6 +86,23 @@ pub fn stepSoloDFlash(self: anytype, req_idx: usize) Error!u32 {
             actual_k += 1;
             if (self.tok.isStopToken(dout.linear_tokens[i])) break;
         }
+        if (req.policy.needsHostLogits(req.thinking.in_thinking)) {
+            actual_k = solo_spec.trimDraftsForPolicy(
+                self,
+                req,
+                pass_tokens[1..],
+                if (!is_greedy) draft_dists[0..] else null,
+                actual_k,
+                max_k,
+            );
+        }
+    } else if (req.policy.needsHostLogits(req.thinking.in_thinking)) {
+        actual_k = solo_spec.encodeForcedTokens(self, req, req.thinking.in_thinking, pass_tokens[1 .. 1 + max_k]);
+        if (!is_greedy) {
+            for (0..actual_k) |i| {
+                draft_dists[i] = dflash.sampling.buildDraftDistFromSlices(pass_tokens[1 + i], &.{}, &.{});
+            }
+        }
     }
 
     const verify_rows = 1 + actual_k;

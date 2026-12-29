@@ -115,6 +115,8 @@ pub fn verifyDraftRows(
     };
     const vocab: decode_policy.VocabView = .{ .slice = self.tok.vocab };
     var sim_thinking = req.thinking.in_thinking;
+    req.policy.specBegin();
+    defer req.policy.specEnd();
 
     if (req.opts.sampling.isGreedy()) {
         var verify_top1: [2 * max_rows]u32 = undefined;
@@ -123,7 +125,7 @@ pub fn verifyDraftRows(
         var i: u32 = 0;
         while (i < actual_k) : (i += 1) {
             var top = verify_top1[2 * i];
-            if (req.policy.blocksTop1(top, sim_thinking)) {
+            if (req.policy.blocksTop1(top, vocab, sim_thinking)) {
                 if (!have_host_logits) {
                     try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
                     have_host_logits = true;
@@ -132,11 +134,14 @@ pub fn verifyDraftRows(
                 top = req.policy.sampleLogits(row_logits, req.pos + i, vocab, sim_thinking).token;
             }
             res.emitted[i] = top;
+            const prev_thinking = sim_thinking;
             const next_t = advanceThinking(sim_thinking, top, self.tok.think_start_id, self.tok.think_end_id);
-            const must_mask = req.policy.triggersMtpBoundary(top, sim_thinking, next_t);
+            const must_mask = req.policy.triggersMtpBoundary(top, prev_thinking, next_t) or
+                req.policy.blocksSpeculation(next_t);
             sim_thinking = next_t;
             if (must_mask) break;
             if (top == pass_tokens[i + 1]) {
+                req.policy.specAdvance(top, vocab, prev_thinking);
                 res.accepted += 1;
             } else {
                 break;
@@ -144,7 +149,7 @@ pub fn verifyDraftRows(
         }
         if (res.accepted == actual_k) {
             var bonus = verify_top1[2 * actual_k];
-            if (req.policy.blocksTop1(bonus, sim_thinking)) {
+            if (req.policy.blocksTop1(bonus, vocab, sim_thinking)) {
                 if (!have_host_logits) {
                     try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
                 }
@@ -164,11 +169,14 @@ pub fn verifyDraftRows(
                 req.policy.verifyDraft(pass_tokens[i + 1], row_logits, req.pos + i, vocab, sim_thinking);
             res.emitted[i] = outcome.token;
             res.emitted_entropy[i] = outcome.entropy;
+            const prev_thinking = sim_thinking;
             const next_t = advanceThinking(sim_thinking, outcome.token, self.tok.think_start_id, self.tok.think_end_id);
-            const must_mask = req.policy.triggersMtpBoundary(outcome.token, sim_thinking, next_t);
+            const must_mask = req.policy.triggersMtpBoundary(outcome.token, prev_thinking, next_t) or
+                req.policy.blocksSpeculation(next_t);
             sim_thinking = next_t;
             if (must_mask) break;
             if (outcome.accepted) {
+                req.policy.specAdvance(outcome.token, vocab, prev_thinking);
                 res.accepted += 1;
             } else {
                 break;
@@ -227,4 +235,85 @@ pub fn advanceThinking(in_thinking: bool, tok: u32, start_id: ?u32, end_id: ?u32
         next = false;
     };
     return next;
+}
+
+/// Encodes deterministic forced JSON bytes into `out` using a stack FBA (zero heap allocs)
+/// and verifies every emitted token against `req.policy.allowsToken` (`#197`).
+pub fn encodeForcedTokens(self: anytype, req: *Request, in_thinking: bool, out: []u32) u32 {
+    if (out.len == 0 or req.policy.blocksSpeculation(in_thinking)) return 0;
+    var byte_buf: [64]u8 = undefined;
+    const n_bytes = req.policy.forcedBytes(in_thinking, &byte_buf);
+    if (n_bytes == 0) return 0;
+
+    var fba_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(fba.allocator());
+    self.tok.encodeInto(fba.allocator(), byte_buf[0..n_bytes], false, &ids) catch return 0;
+    if (ids.items.len == 0) return 0;
+
+    const vocab: decode_policy.VocabView = .{ .slice = self.tok.vocab };
+    req.policy.specBegin();
+    defer req.policy.specEnd();
+    const limit = @min(ids.items.len, out.len);
+    var valid: u32 = 0;
+    for (ids.items[0..limit]) |tid| {
+        if (!req.policy.allowsToken(tid, vocab, in_thinking)) break;
+        out[valid] = tid;
+        req.policy.specAdvance(tid, vocab, in_thinking);
+        valid += 1;
+        if (self.tok.isStopToken(tid)) break;
+    }
+    return valid;
+}
+
+/// Returns the valid prefix length of `drafts[0..k]` allowed by `req.policy`
+/// using speculative PDA lookahead (`#197`).
+pub fn trimDraftsOnly(self: anytype, req: *Request, drafts: []const u32, k: u32) u32 {
+    if (!req.policy.needsHostLogits(req.thinking.in_thinking)) return k;
+    const vocab: decode_policy.VocabView = .{ .slice = self.tok.vocab };
+    const n_in: usize = @min(@as(usize, k), drafts.len);
+    req.policy.specBegin();
+    defer req.policy.specEnd();
+
+    var sim_thinking = req.thinking.in_thinking;
+    var accepted: u32 = 0;
+    for (0..n_in) |i| {
+        const tid = drafts[i];
+        if (!req.policy.allowsToken(tid, vocab, sim_thinking)) break;
+        accepted = @intCast(i + 1);
+        const prev_t = sim_thinking;
+        const next_t = advanceThinking(sim_thinking, tid, self.tok.think_start_id, self.tok.think_end_id);
+        req.policy.specAdvance(tid, vocab, prev_t);
+        sim_thinking = next_t;
+        if (req.policy.triggersMtpBoundary(tid, prev_t, next_t) or req.policy.blocksSpeculation(next_t)) break;
+    }
+    return accepted;
+}
+
+/// Trims speculative drafts `drafts[0..k]` against `req.policy.allowsToken` and, when
+/// draft `0` is refused, rescues up to `max_k` deterministic forced JSON tokens
+/// (updating `draft_dists` to exact point-mass proposals when non-null, `#197`).
+pub fn trimDraftsForPolicy(
+    self: anytype,
+    req: *Request,
+    drafts: []u32,
+    draft_dists: ?[]dflash.DraftDist,
+    k: u32,
+    max_k: u32,
+) u32 {
+    if (!req.policy.needsHostLogits(req.thinking.in_thinking)) return k;
+    const accepted = trimDraftsOnly(self, req, drafts, @min(k, max_k));
+    if (accepted > 0) return accepted;
+    const cap: usize = @min(@as(usize, max_k), drafts.len);
+    if (cap == 0) return 0;
+    const n_forced = encodeForcedTokens(self, req, req.thinking.in_thinking, drafts[0..cap]);
+    if (n_forced > 0) {
+        if (draft_dists) |dists| {
+            for (0..@min(@as(usize, n_forced), dists.len)) |i| {
+                dists[i] = dflash.sampling.buildDraftDistFromSlices(drafts[i], &.{}, &.{});
+            }
+        }
+    }
+    return n_forced;
 }

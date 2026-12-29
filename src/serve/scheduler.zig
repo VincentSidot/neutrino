@@ -693,7 +693,7 @@ pub fn Scheduler(comptime Spec: type) type {
                         const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
                         break :blk rem_gen >= 2 and
                             (req.pos + 2 < max_ctx) and
-                            !req.policy.needsHostLogits(req.thinking.in_thinking) and
+                            !req.policy.blocksSpeculation(req.thinking.in_thinking) and
                             !req.thinking.shouldForceClose(self.tok.think_end_id) and
                             (req.opts.probe_logit_ids == null or req.stats.probe_logits != null) and
                             (req.opts.probe_logit_ids3 == null or req.stats.probe_logits3 != null) and
@@ -1151,7 +1151,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 row_slot[bi] = req.slot.?;
                 const force_think_end = req.thinking.shouldForceClose(self.tok.think_end_id);
                 if (req.latent_remaining > 0 or (!force_think_end and (!req.opts.sampling.isGreedy() or
-                    req.policy.needsHostLogits(req.thinking.in_thinking) or
+                    req.policy.blocksSpeculation(req.thinking.in_thinking) or
                     (req.opts.probe_logit_ids != null and req.stats.probe_logits == null) or
                     (req.opts.probe_logit_ids3 != null and req.stats.probe_logits3 == null) or
                     (req.opts.include_entropy and req.stats.first_step_entropy == null))))
@@ -1225,7 +1225,7 @@ pub fn Scheduler(comptime Spec: type) type {
                         next_toks[bi] = self.tok.think_end_id.?;
                     } else {
                         next_toks[bi] = top1_buf[2 * bi];
-                        if (req.policy.blocksTop1(next_toks[bi], req.thinking.in_thinking)) {
+                        if (req.policy.blocksTop1(next_toks[bi], .{ .slice = self.tok.vocab }, req.thinking.in_thinking)) {
                             need_host_logits = true;
                         }
                     }

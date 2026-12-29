@@ -142,6 +142,7 @@ pub const DecodePolicy = struct {
     json_mask: json_schema_mask.JsonSchemaMask = .{},
     compute_entropy: bool = false,
     think_close_id: ?u32 = null,
+    spec_saved_json: ?json_schema_mask.JsonSchemaMask.Snapshot = null,
 
     /// Builds a `DecodePolicy` configured for Qwen4 (`ToolMask` + `JsonSchemaMask`) with explicit RNG `seed`.
     pub fn initQwen4(opts: common.GenerateOptions, seed: u64, tok: *const tokenizer.Tokenizer) DecodePolicy {
@@ -194,9 +195,50 @@ pub const DecodePolicy = struct {
         return self.tool_mask.needsHostLogits(in_thinking) or self.json_mask.needsHostLogits(in_thinking);
     }
 
+    /// True if speculative drafting must be disabled at the current step.
+    /// Tool-call header transitions pause speculation; JSON schema keeps MTP/DFlash active (`#197`).
+    pub fn blocksSpeculation(self: *const DecodePolicy, in_thinking: bool) bool {
+        return self.tool_mask.needsHostLogits(in_thinking);
+    }
+
+    /// True when `tok_id` is allowed by both tool-calling and JSON-schema masks (`#197`).
+    pub fn allowsToken(self: *const DecodePolicy, tok_id: u32, vocab: VocabView, in_thinking: bool) bool {
+        return !self.tool_mask.blocksTop1(tok_id, in_thinking) and
+            self.json_mask.allowsToken(tok_id, vocab.piece(tok_id), in_thinking);
+    }
+
     /// True if greedy GPU `top1_tok` violates an active constraint and needs masked host resampling.
-    pub fn blocksTop1(self: DecodePolicy, top1_tok: u32, in_thinking: bool) bool {
-        return self.tool_mask.blocksTop1(top1_tok, in_thinking) or self.json_mask.needsHostLogits(in_thinking);
+    pub fn blocksTop1(self: *const DecodePolicy, top1_tok: u32, vocab: VocabView, in_thinking: bool) bool {
+        return self.tool_mask.blocksTop1(top1_tok, in_thinking) or
+            !self.json_mask.allowsToken(top1_tok, vocab.piece(top1_tok), in_thinking);
+    }
+
+    /// Captures the current JSON-schema PDA state before speculative draft trimming or verification (`#197`).
+    pub fn specBegin(self: *DecodePolicy) void {
+        if (self.json_mask.isEnabled()) {
+            self.spec_saved_json = self.json_mask.snapshot();
+        }
+    }
+
+    /// Advances the speculative JSON-schema PDA state across an accepted/drafted token (`#197`).
+    pub fn specAdvance(self: *DecodePolicy, tok_id: u32, vocab: VocabView, was_in_thinking: bool) void {
+        if (self.json_mask.isEnabled()) {
+            self.json_mask.onCommitted(tok_id, vocab.piece(tok_id), was_in_thinking);
+        }
+    }
+
+    /// Restores the JSON-schema PDA state saved by `specBegin` (`#197`).
+    pub fn specEnd(self: *DecodePolicy) void {
+        if (self.spec_saved_json) |snap| {
+            self.json_mask.restore(snap);
+            self.spec_saved_json = null;
+        }
+    }
+
+    /// Writes deterministic forced JSON bytes into `out` when JSON schema is active outside thinking (`#197`).
+    pub fn forcedBytes(self: *const DecodePolicy, in_thinking: bool, out: []u8) usize {
+        if (self.tool_mask.needsHostLogits(in_thinking)) return 0;
+        return self.json_mask.forcedBytes(in_thinking, out);
     }
 
     /// True if committing `tok_id` crosses a tool-header or `</think>`/`[/THINK]` -> JSON-schema
@@ -219,10 +261,107 @@ pub const DecodePolicy = struct {
         }
     }
 
-    /// Attempts fast GPU Top-K sampling (returns `null` only when the current step
-    /// actively masks logits, keeping 0-overhead GPU top-K on 99.9% of tokens in `mode == .auto`).
-    pub fn sampleTopK(self: *DecodePolicy, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleResult {
-        if (self.tool_mask.masksAnyToken(in_thinking) or self.json_mask.needsHostLogits(in_thinking)) return null;
+    const FilteredTopK = struct {
+        ids: [64]u32 = undefined,
+        vals: [64]f32 = undefined,
+        len: usize = 0,
+        eff_params: sampler.Params = .{},
+        greedy_best_id: u32 = 0,
+        greedy_entropy: f32 = std.math.nan(f32),
+    };
+
+    fn filterTopKForJson(
+        self: *const DecodePolicy,
+        ids: []const u32,
+        vals: []const f32,
+        vocab: VocabView,
+        in_thinking: bool,
+    ) ?FilteredTopK {
+        if (ids.len == 0 or ids.len != vals.len or ids.len > 64) return null;
+        var out: FilteredTopK = .{ .eff_params = self.params };
+        var m: usize = 0;
+        for (ids, vals) |id, val| {
+            if (!std.math.isFinite(val)) continue;
+            if (!self.json_mask.allowsToken(id, vocab.piece(id), in_thinking)) continue;
+            out.ids[m] = id;
+            out.vals[m] = val;
+            m += 1;
+        }
+        if (m == 0) return null;
+
+        // Normalize equal-logit ties to ascending token ID to match full-vocab argmax / buildDistribution.
+        var ti: usize = 0;
+        while (ti + 1 < m) {
+            if (out.vals[ti] == out.vals[ti + 1]) {
+                var tj = ti + 1;
+                while (tj < m and out.vals[tj] == out.vals[ti]) : (tj += 1) {}
+                std.sort.insertion(u32, out.ids[ti..tj], {}, std.sort.asc(u32));
+                ti = tj;
+            } else {
+                ti += 1;
+            }
+        }
+
+        const cutoff = vals[vals.len - 1];
+        const finite_cutoff = std.math.isFinite(cutoff);
+        out.len = m;
+
+        if (self.params.isGreedy()) {
+            if (finite_cutoff and out.vals[0] <= cutoff) return null;
+            out.greedy_best_id = out.ids[0];
+            if (self.compute_entropy) {
+                if (m < sampler.entropy_top_k and finite_cutoff) return null;
+                out.greedy_entropy = sampler.logitsEntropy(out.vals[0..@min(m, sampler.entropy_top_k)]);
+            }
+            return out;
+        }
+
+        const topk_exact = self.params.top_k > 0 and
+            self.params.top_k <= 64 and
+            m >= self.params.top_k and
+            (!finite_cutoff or out.vals[self.params.top_k - 1] > cutoff);
+        const temp_clamped = @max(self.params.temperature, 1e-4);
+        const minp_exact = self.params.min_p > 0.0 and
+            self.params.min_p < 1.0 and
+            (!finite_cutoff or cutoff < out.vals[0] + temp_clamped * @as(f32, @floatCast(@log(@as(f64, self.params.min_p)))));
+        if (!topk_exact and !minp_exact) return null;
+
+        if (self.compute_entropy) {
+            const full_k_cap: usize = if (self.params.top_k > 0) @as(usize, self.params.top_k) else sampler.Params.max_top_k;
+            if (m < @min(full_k_cap, sampler.entropy_top_k) and finite_cutoff) return null;
+        }
+        if (!topk_exact) {
+            out.eff_params.top_k = @intCast(m);
+        }
+        return out;
+    }
+
+    /// Attempts fast GPU Top-K sampling (3-tier lazy logits: supports active JSON schema
+    /// when Top-64 proves bit-exactness, returning `null` to fall back to full host logits, `#197`).
+    pub fn sampleTopK(
+        self: *DecodePolicy,
+        ids: []const u32,
+        vals: []const f32,
+        pos: usize,
+        vocab: VocabView,
+        in_thinking: bool,
+    ) ?SampleResult {
+        if (self.tool_mask.masksAnyToken(in_thinking)) return null;
+        if (self.json_mask.needsHostLogits(in_thinking)) {
+            const f = self.filterTopKForJson(ids, vals, vocab, in_thinking) orelse return null;
+            if (self.params.isGreedy()) {
+                return .{ .token = f.greedy_best_id, .entropy = f.greedy_entropy };
+            }
+            var ent: f32 = std.math.nan(f32);
+            const tok = self.samp.sampleFromTopK(
+                f.ids[0..f.len],
+                f.vals[0..f.len],
+                f.eff_params,
+                pos,
+                if (self.compute_entropy) &ent else null,
+            ) orelse return null;
+            return .{ .token = tok, .entropy = ent };
+        }
         var ent: f32 = std.math.nan(f32);
         const tok = self.samp.sampleFromTopK(ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
         return .{ .token = tok, .entropy = ent };
@@ -244,17 +383,38 @@ pub const DecodePolicy = struct {
         return self.samp.sampleDraftFromTopK(ids, vals, self.params, pos);
     }
 
-    /// Exact lossless Leviathan verification over a GPU target top-K shortlist
-    /// (returns `null` when masking is active or full-vocab target `p(x)` is needed).
+    /// Exact lossless Leviathan verification over a GPU target top-K shortlist, including
+    /// active JSON schema when Top-64 proves exactness (`null` -> Tier 2 full vocab fallback, `#197`).
     pub fn verifyDraftDistTopK(
         self: *const DecodePolicy,
         draft: *const sampler.DraftDist,
         ids: []const u32,
         vals: []const f32,
         pos: usize,
+        vocab: VocabView,
         in_thinking: bool,
     ) ?sampler.SpecOutcomeWithEntropy {
-        if (self.tool_mask.masksAnyToken(in_thinking) or self.json_mask.needsHostLogits(in_thinking)) return null;
+        if (self.tool_mask.masksAnyToken(in_thinking)) return null;
+        if (self.json_mask.needsHostLogits(in_thinking)) {
+            const f = self.filterTopKForJson(ids, vals, vocab, in_thinking) orelse return null;
+            if (self.params.isGreedy()) {
+                return .{
+                    .accepted = f.greedy_best_id == draft.token,
+                    .token = f.greedy_best_id,
+                    .entropy = f.greedy_entropy,
+                };
+            }
+            var ent: f32 = std.math.nan(f32);
+            const out = self.samp.verifyDraftFromTopK(
+                draft,
+                f.ids[0..f.len],
+                f.vals[0..f.len],
+                f.eff_params,
+                pos,
+                if (self.compute_entropy) &ent else null,
+            ) orelse return null;
+            return .{ .accepted = out.accepted, .token = out.token, .entropy = ent };
+        }
         var ent: f32 = std.math.nan(f32);
         const out = self.samp.verifyDraftFromTopK(draft, ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
         return .{ .accepted = out.accepted, .token = out.token, .entropy = ent };
@@ -321,20 +481,129 @@ test "DecodePolicy keeps fast GPU Top-K active in Tekken auto mode until [TOOL_C
     };
     const ids = [_]u32{ 100, 101, 102, 103 };
     const vals = [_]f32{ 8.0, 2.0, 1.0, 0.0 };
+    const empty_vocab: VocabView = .{ .slice = &.{} };
 
     // Normal state: zero tokens masked, so fast GPU Top-K succeeds without full host logits.
     try std.testing.expect(!pol.needsHostLogits(false));
-    try std.testing.expect(pol.sampleTopK(&ids, &vals, 0, false) != null);
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 0, empty_vocab, false) != null);
 
     // Committing [TOOL_CALLS] (9) triggers boundary and switches to host logit masking.
     try std.testing.expect(pol.triggersMtpBoundary(9, false, false));
     pol.onCommitted(9, "[TOOL_CALLS]", false);
     try std.testing.expect(pol.needsHostLogits(false));
-    try std.testing.expect(pol.sampleTopK(&ids, &vals, 1, false) == null);
+    try std.testing.expect(pol.blocksSpeculation(false));
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 1, empty_vocab, false) == null);
 
     // Committing "eval" + [ARGS] (32) returns to normal fast path.
     pol.onCommitted(100, "eval", false);
     pol.onCommitted(32, "[ARGS]", false);
     try std.testing.expect(!pol.needsHostLogits(false));
-    try std.testing.expect(pol.sampleTopK(&ids, &vals, 3, false) != null);
+    try std.testing.expect(!pol.blocksSpeculation(false));
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 3, empty_vocab, false) != null);
+}
+
+test "DecodePolicy keeps speculation active under JSON schema and matches full-vocab Top-K bit-for-bit (#197)" {
+    const nodes = [_]json_schema_mask.SchemaNode{.{ .kind = .string }};
+    const schema: json_schema_mask.CompiledSchema = .{ .nodes = &nodes };
+
+    // Build a 96-token vocabulary where valid string tokens start with `"` (at step 0) or chars (inside string).
+    var vocab_arr: [96][]const u8 = undefined;
+    vocab_arr[0] = ""; // EOS
+    vocab_arr[1] = "\"";
+    for (2..96) |i| {
+        vocab_arr[i] = if (i % 3 == 0) "a" else if (i % 3 == 1) "\"x" else "}";
+    }
+    const vv: VocabView = .{ .slice = &vocab_arr };
+
+    var pol: DecodePolicy = .{
+        .samp = sampler.Sampler.init(77),
+        .params = .{ .temperature = 0.0 },
+        .tool_mask = .none,
+        .json_mask = json_schema_mask.JsonSchemaMask.init(schema, 0, null),
+        .compute_entropy = false,
+    };
+
+    // JSON schema does NOT block speculation, and blocksTop1 checks the exact candidate token!
+    try std.testing.expect(!pol.blocksSpeculation(false));
+    try std.testing.expect(!pol.blocksTop1(1, vv, false)); // `"` allowed at string start
+    try std.testing.expect(pol.blocksTop1(3, vv, false)); // `"a"` disallowed before opening `"`
+
+    // Speculative begin/advance/end leaves real state untouched.
+    pol.specBegin();
+    pol.specAdvance(1, vv, false);
+    try std.testing.expect(pol.allowsToken(3, vv, false)); // `"a"` allowed inside string
+    pol.specEnd();
+    try std.testing.expect(!pol.allowsToken(3, vv, false)); // restored back to string start
+
+    // Build descending logits over 96 tokens and top-64 slice.
+    var base_logits: [96]f32 = undefined;
+    var top_ids: [64]u32 = undefined;
+    var top_vals: [64]f32 = undefined;
+    for (0..96) |i| {
+        base_logits[i] = 20.0 - @as(f32, @floatFromInt(i)) * 0.25;
+    }
+    // Extract exact top-64 (indices 0..63 are already strictly descending).
+    for (0..64) |i| {
+        top_ids[i] = @intCast(i);
+        top_vals[i] = base_logits[i];
+    }
+
+    // 1. Greedy masked sampleTopK vs sampleLogits (parity).
+    {
+        var full = base_logits;
+        const ref = pol.sampleLogits(&full, 5, vv, false);
+        const got = pol.sampleTopK(&top_ids, &top_vals, 5, vv, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(ref.token, got.token);
+    }
+
+    // 2. Greedy tie at 64th cutoff MUST return `null` (Tier 2 fallback).
+    {
+        var tie_ids: [64]u32 = undefined;
+        var tie_vals: [64]f32 = undefined;
+        for (0..64) |i| {
+            tie_ids[i] = if (i == 63) 1 else 2; // only 64th entry is valid (`"`), tied at cutoff
+            tie_vals[i] = if (i == 63) 5.0 else 10.0;
+        }
+        try std.testing.expect(pol.sampleTopK(&tie_ids, &tie_vals, 0, vv, false) == null);
+    }
+
+    // 3. Stochastic top_k <= 64 and top_k == 0 + min_p masked parity for both sampleTopK & verifyDraftDistTopK.
+    const cases = [_]sampler.Params{
+        .{ .temperature = 0.7, .top_p = 0.95, .top_k = 12, .min_p = 0.0 },
+        .{ .temperature = 0.6, .top_p = 0.95, .top_k = 0, .min_p = 0.05 },
+        .{ .temperature = 0.8, .top_p = 0.95, .top_k = 40, .min_p = 0.05 },
+    };
+    var draft: sampler.DraftDist = .{ .token = 1, .token_prob = 0.6, .len = 2 };
+    draft.ids[0] = 1;
+    draft.probs[0] = 0.6;
+    draft.ids[1] = 4;
+    draft.probs[1] = 0.4;
+
+    for (cases) |p| {
+        var sp = pol;
+        sp.params = p;
+        sp.compute_entropy = true;
+        for (0..16) |pos| {
+            var full_s = base_logits;
+            const ref_s = sp.sampleLogits(&full_s, pos, vv, false);
+            const got_s = sp.sampleTopK(&top_ids, &top_vals, pos, vv, false) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(ref_s.token, got_s.token);
+            try std.testing.expectApproxEqAbs(ref_s.entropy, got_s.entropy, 1e-5);
+
+            var full_v = base_logits;
+            const ref_v = sp.verifyDraftDistLogits(&draft, &full_v, pos, vv, false);
+            const got_v = sp.verifyDraftDistTopK(&draft, &top_ids, &top_vals, pos, vv, false) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(ref_v.accepted, got_v.accepted);
+            try std.testing.expectEqual(ref_v.token, got_v.token);
+            try std.testing.expectApproxEqAbs(ref_v.entropy, got_v.entropy, 1e-5);
+        }
+    }
+
+    // 4. All 64 top tokens disallowed -> returns `null` (Tier 2 full host logits).
+    {
+        var bad_ids: [64]u32 = @splat(2); // "}" disallowed at string start
+        var bad_vals: [64]f32 = @splat(10.0);
+        try std.testing.expect(pol.sampleTopK(&bad_ids, &bad_vals, 0, vv, false) == null);
+        try std.testing.expect(pol.verifyDraftDistTopK(&draft, &bad_ids, &bad_vals, 0, vv, false) == null);
+    }
 }

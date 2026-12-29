@@ -764,7 +764,172 @@ pub const ParserState = struct {
             .num_int_zero, .num_int_digits, .num_frac_digits, .num_exp_digits => unreachable,
         }
     }
+
+    /// Simulates forward on a stack copy of `self`, chaining deterministic forced JSON
+    /// bytes across frame pushes/pops into `out` (returns bytes written). Every emitted
+    /// byte is verified via `stepByte`, guaranteeing syntactic and schema validity (`#197`).
+    pub fn forcedBytes(self: *const ParserState, nodes: []const SchemaNode, out: []u8) usize {
+        if (out.len == 0 or self.done or self.depth == 0) return 0;
+        var st = self.*;
+        var len: usize = 0;
+
+        while (len < out.len and !st.done and st.depth > 0) {
+            const f = st.stack[st.depth - 1];
+            const node = nodes[f.node_idx];
+            switch (f.phase) {
+                .lit_match => {
+                    const target = lit_strings[f.lit_target];
+                    if (f.lit_pos >= target.len) break;
+                    if (!pushForcedSlice(&st, nodes, out, &len, target[f.lit_pos..])) break;
+                },
+                .obj_key_str => {
+                    if (node.kind != .object or node.additional_properties) break;
+                    const prefix = f.ident_buf[0..f.ident_len];
+                    var match_count: usize = 0;
+                    var first_match: []const u8 = "";
+                    var lcp_len: usize = 0;
+                    for (node.props, 0..) |p, i| {
+                        if ((f.emitted_mask & (@as(u64, 1) << @as(u6, @intCast(i)))) != 0) continue;
+                        if (!std.mem.startsWith(u8, p.name, prefix)) continue;
+                        if (match_count == 0) {
+                            first_match = p.name;
+                            lcp_len = p.name.len;
+                        } else {
+                            lcp_len = @min(lcp_len, commonPrefixLen(first_match[0..lcp_len], p.name));
+                        }
+                        match_count += 1;
+                    }
+                    if (match_count == 1) {
+                        if (!pushForcedSlice(&st, nodes, out, &len, first_match[f.ident_len..])) break;
+                        if (!pushForcedByte(&st, nodes, out, &len, '"')) break;
+                    } else if (match_count > 1 and lcp_len > f.ident_len) {
+                        _ = pushForcedSlice(&st, nodes, out, &len, first_match[f.ident_len..lcp_len]);
+                        break;
+                    } else {
+                        break;
+                    }
+                },
+                .str_body => {
+                    if (node.kind != .string or node.enum_vals.len == 0) break;
+                    const prefix = f.ident_buf[0..f.ident_len];
+                    var match_count: usize = 0;
+                    var first_match: []const u8 = "";
+                    var lcp_len: usize = 0;
+                    for (node.enum_vals) |ev| {
+                        if (!std.mem.startsWith(u8, ev, prefix)) continue;
+                        if (match_count == 0) {
+                            first_match = ev;
+                            lcp_len = ev.len;
+                        } else {
+                            lcp_len = @min(lcp_len, commonPrefixLen(first_match[0..lcp_len], ev));
+                        }
+                        match_count += 1;
+                    }
+                    if (match_count == 1) {
+                        if (!pushForcedSlice(&st, nodes, out, &len, first_match[f.ident_len..])) break;
+                        if (!pushForcedByte(&st, nodes, out, &len, '"')) break;
+                    } else if (match_count > 1 and lcp_len > f.ident_len) {
+                        _ = pushForcedSlice(&st, nodes, out, &len, first_match[f.ident_len..lcp_len]);
+                        break;
+                    } else {
+                        break;
+                    }
+                },
+                .val_start => {
+                    const forced = forcedValStartSlice(node.kind) orelse break;
+                    if (!pushForcedSlice(&st, nodes, out, &len, forced)) break;
+                },
+                .obj_colon => {
+                    if (!pushForcedByte(&st, nodes, out, &len, ':')) break;
+                },
+                .obj_start_or_key => {
+                    if (node.kind != .object) break;
+                    if (!node.additional_properties and !hasRemainingProp(node, f.emitted_mask)) {
+                        if (!pushForcedByte(&st, nodes, out, &len, '}')) break;
+                    } else if ((f.emitted_mask & node.required_mask) != node.required_mask) {
+                        if (!pushForcedByte(&st, nodes, out, &len, '"')) break;
+                    } else {
+                        break;
+                    }
+                },
+                .obj_next_key => {
+                    if (!pushForcedByte(&st, nodes, out, &len, '"')) break;
+                },
+                .obj_after_val => {
+                    if (node.kind != .object) break;
+                    if (!node.additional_properties and !hasRemainingProp(node, f.emitted_mask)) {
+                        if (!pushForcedByte(&st, nodes, out, &len, '}')) break;
+                    } else if ((f.emitted_mask & node.required_mask) != node.required_mask) {
+                        if (!pushForcedByte(&st, nodes, out, &len, ',')) break;
+                    } else {
+                        break;
+                    }
+                },
+                .arr_start_or_elem => {
+                    if (node.kind != .array) break;
+                    if (node.max_len > 0 and f.count >= node.max_len) {
+                        if (!pushForcedByte(&st, nodes, out, &len, ']')) break;
+                    } else if (f.count < node.min_len) {
+                        const child_idx = if (node.has_child) node.child_idx else f.node_idx;
+                        const forced = forcedValStartSlice(nodes[child_idx].kind) orelse break;
+                        if (!pushForcedSlice(&st, nodes, out, &len, forced)) break;
+                    } else {
+                        break;
+                    }
+                },
+                .arr_next_elem => {
+                    const child_idx = if (node.kind == .array and node.has_child) node.child_idx else f.node_idx;
+                    const forced = forcedValStartSlice(nodes[child_idx].kind) orelse break;
+                    if (!pushForcedSlice(&st, nodes, out, &len, forced)) break;
+                },
+                .arr_after_elem => {
+                    if (node.kind != .array) break;
+                    if (node.max_len > 0 and f.count >= node.max_len) {
+                        if (!pushForcedByte(&st, nodes, out, &len, ']')) break;
+                    } else if (f.count < node.min_len) {
+                        if (!pushForcedByte(&st, nodes, out, &len, ',')) break;
+                    } else {
+                        break;
+                    }
+                },
+                else => break,
+            }
+        }
+        return len;
+    }
 };
+
+fn forcedValStartSlice(kind: SchemaNode.Kind) ?[]const u8 {
+    return switch (kind) {
+        .object => "{",
+        .array => "[",
+        .string => "\"",
+        .null_val => "null",
+        .any, .integer, .number, .boolean, .union_type => null,
+    };
+}
+
+fn pushForcedByte(st: *ParserState, nodes: []const SchemaNode, out: []u8, len: *usize, b: u8) bool {
+    if (len.* >= out.len) return false;
+    if (!st.stepByte(nodes, b)) return false;
+    out[len.*] = b;
+    len.* += 1;
+    return true;
+}
+
+fn pushForcedSlice(st: *ParserState, nodes: []const SchemaNode, out: []u8, len: *usize, s: []const u8) bool {
+    for (s) |b| {
+        if (!pushForcedByte(st, nodes, out, len, b)) return false;
+    }
+    return true;
+}
+
+fn commonPrefixLen(a: []const u8, b: []const u8) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
 
 fn findPropIndex(node: SchemaNode, key: []const u8) ?usize {
     for (node.props, 0..) |p, i| {
@@ -804,11 +969,19 @@ fn matchesEnumPrefix(vals: []const []const u8, prefix: []const u8, next_b: u8) b
 
 /// Per-request stateful logit mask enforcing a `CompiledSchema` on assistant content tokens (`#143`).
 pub const JsonSchemaMask = struct {
+    /// Stack-copyable snapshot of mutable PDA state for speculative lookahead (`#197`).
+    pub const Snapshot = struct {
+        state: ParserState,
+        started: bool,
+        think_done: bool,
+    };
+
     nodes: []const SchemaNode = &.{},
     eos_id: u32 = 0,
     think_open_id: ?u32 = null,
     state: ParserState = ParserState.init(),
     started: bool = false,
+    think_done: bool = false,
 
     /// Initializes a disabled or active `JsonSchemaMask`.
     pub fn init(schema: ?CompiledSchema, eos_id: u32, think_open_id: ?u32) JsonSchemaMask {
@@ -818,7 +991,20 @@ pub const JsonSchemaMask = struct {
             .think_open_id = think_open_id,
             .state = ParserState.init(),
             .started = false,
+            .think_done = false,
         };
+    }
+
+    /// Captures a stack-copyable snapshot of the current PDA state for speculative lookahead (`#197`).
+    pub fn snapshot(self: *const JsonSchemaMask) Snapshot {
+        return .{ .state = self.state, .started = self.started, .think_done = self.think_done };
+    }
+
+    /// Restores a previously captured speculative snapshot (`#197`).
+    pub fn restore(self: *JsonSchemaMask, snap: Snapshot) void {
+        self.state = snap.state;
+        self.started = snap.started;
+        self.think_done = snap.think_done;
     }
 
     /// True when JSON-schema masking is configured for this request.
@@ -829,6 +1015,32 @@ pub const JsonSchemaMask = struct {
     /// True when host logit masking must run on the current step (always `false` inside thinking!).
     pub fn needsHostLogits(self: *const JsonSchemaMask, in_thinking: bool) bool {
         return self.isEnabled() and !in_thinking;
+    }
+
+    /// O(piece.len) per-token validity predicate matching `applyMask` bit-for-bit (`#197`).
+    pub fn allowsToken(self: *const JsonSchemaMask, id: u32, piece: []const u8, in_thinking: bool) bool {
+        if (!self.isEnabled() or in_thinking) return true;
+        if (id == self.eos_id) return self.state.canFinish(self.nodes);
+        if (!self.started and !self.think_done) {
+            if (self.think_open_id) |tid| {
+                if (id == tid) return true;
+            }
+        }
+        if (piece.len == 0) return false;
+        var tmp = self.state;
+        for (piece) |b| {
+            if (!tmp.stepByte(self.nodes, b)) return false;
+        }
+        return true;
+    }
+
+    /// Chains deterministic forced JSON bytes into `out` when active outside thinking (`#197`).
+    /// Avoids forcing structural bytes before the first token when `think_open_id != null`
+    /// and no reasoning block has finished yet so the model remains free to think first.
+    pub fn forcedBytes(self: *const JsonSchemaMask, in_thinking: bool, out: []u8) usize {
+        if (!self.isEnabled() or in_thinking or out.len == 0) return 0;
+        if (!self.started and !self.think_done and self.think_open_id != null) return 0;
+        return self.state.forcedBytes(self.nodes, out);
     }
 
     /// Masks disallowed tokens in `logits` to `-inf` using an O(1) 256-bit first-byte filter
@@ -851,7 +1063,7 @@ pub const JsonSchemaMask = struct {
             }
         }
         const can_eos = self.state.canFinish(self.nodes);
-        const allow_think = !self.started;
+        const allow_think = !self.started and !self.think_done;
 
         var kept: usize = 0;
         var best_id: usize = 0;
@@ -915,7 +1127,11 @@ pub const JsonSchemaMask = struct {
 
     /// Advances PDA state after committing token `id` (`piece` bytes) outside thinking.
     pub fn onCommitted(self: *JsonSchemaMask, id: u32, piece: []const u8, was_in_thinking: bool) void {
-        if (!self.isEnabled() or was_in_thinking) return;
+        if (!self.isEnabled()) return;
+        if (was_in_thinking) {
+            self.think_done = true;
+            return;
+        }
         if (self.think_open_id) |tid| {
             if (id == tid) return;
         }
@@ -1035,4 +1251,177 @@ test "JsonSchemaMask supports json_object mode with arbitrary nested JSON (#143)
     const sample = "{\"a\":[1,-2.5e3,true,false,null,\"hi\\n\\u0041\"],\"b\":{}}";
     for (sample) |b| try std.testing.expect(st.stepByte(compiled.nodes, b));
     try std.testing.expect(st.canFinish(compiled.nodes));
+}
+
+test "JsonSchemaMask snapshot/restore and allowsToken parity with applyMask (#197)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ra = arena.allocator();
+
+    const rf_json =
+        \\{"type":"json_schema","json_schema":{"name":"check","schema":{
+        \\  "type":"object",
+        \\  "additionalProperties":false,
+        \\  "required":["ok","tag"],
+        \\  "properties":{
+        \\    "ok":{"type":"boolean"},
+        \\    "tag":{"type":"string","enum":["alpha","alpine"]}
+        \\  }
+        \\}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, ra, rf_json, .{});
+    const compiled = (try compileResponseFormat(ra, parsed.value)).?;
+
+    const vocab = [_][]const u8{
+        "", // 0 = EOS
+        "[THINK]", // 1 = think_open
+        "{", // 2
+        "\"ok\":", // 3
+        "true,", // 4
+        "\"tag\":\"alpha\"", // 5
+        "}", // 6
+        "\"bad\":1", // 7
+        " ", // 8
+        "false", // 9
+    };
+    const v_ctx: VocabSliceCtx = .{ .vocab = &vocab };
+    var mask = JsonSchemaMask.init(compiled, 0, 1);
+
+    const steps = [_]u32{ 2, 3, 4, 5, 6 };
+    for (steps) |commit_id| {
+        var logits: [vocab.len]f32 = @splat(1.0);
+        mask.applyMask(&logits, vocabSlicePiece, &v_ctx, false);
+        for (vocab, 0..) |piece, i| {
+            const expected = std.math.isFinite(logits[i]);
+            try std.testing.expectEqual(expected, mask.allowsToken(@intCast(i), piece, false));
+            try std.testing.expect(mask.allowsToken(@intCast(i), piece, true));
+        }
+
+        // Snapshot, speculatively advance, verify divergence, then restore exact state.
+        const snap = mask.snapshot();
+        mask.onCommitted(commit_id, vocab[commit_id], false);
+        const after_ok = mask.allowsToken(0, vocab[0], false);
+        mask.restore(snap);
+        for (vocab, 0..) |piece, i| {
+            try std.testing.expectEqual(std.math.isFinite(logits[i]), mask.allowsToken(@intCast(i), piece, false));
+        }
+        // Now genuinely commit to advance to next state.
+        mask.onCommitted(commit_id, vocab[commit_id], false);
+        try std.testing.expectEqual(after_ok, mask.allowsToken(0, vocab[0], false));
+    }
+    try std.testing.expect(mask.allowsToken(0, vocab[0], false));
+}
+
+test "JsonSchemaMask forcedBytes chains braces, keys, LCPs, enums, literals, and closing (#197)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ra = arena.allocator();
+
+    // 1. Single required key chained straight into string value and nested closing `}}`.
+    {
+        const rf_json =
+            \\{"type":"json_schema","json_schema":{"name":"nested","schema":{
+            \\  "type":"object","additionalProperties":false,"required":["outer"],
+            \\  "properties":{
+            \\    "outer":{
+            \\      "type":"object","additionalProperties":false,"required":["only_key"],
+            \\      "properties":{"only_key":{"type":"string"}}
+            \\    }
+            \\  }
+            \\}}}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, ra, rf_json, .{});
+        const compiled = (try compileResponseFormat(ra, parsed.value)).?;
+
+        // When think_open_id != null and !started, do not force before first token.
+        var m_think = JsonSchemaMask.init(compiled, 0, 1);
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), m_think.forcedBytes(false, &buf));
+
+        // When think_open_id == null, chain all deterministic structural bytes immediately!
+        var m = JsonSchemaMask.init(compiled, 0, null);
+        const n0 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("{\"outer\":{\"only_key\":\"", buf[0..n0]);
+        m.onCommitted(2, buf[0..n0], false);
+        m.onCommitted(3, "hi\"", false);
+        const n_close = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("}}", buf[0..n_close]);
+    }
+
+    // 2. Key LCP, single remaining key, enum LCP, boolean/null literal completions.
+    {
+        const rf_json =
+            \\{"type":"json_schema","json_schema":{"name":"lcp","schema":{
+            \\  "type":"object","additionalProperties":false,
+            \\  "required":["user_name","user_role","flag","empty"],
+            \\  "properties":{
+            \\    "user_name":{"type":"string","enum":["admin_a","admin_b"]},
+            \\    "user_role":{"type":"string","enum":["solo"]},
+            \\    "flag":{"type":"boolean"},
+            \\    "empty":{"type":"null"}
+            \\  }
+            \\}}}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, ra, rf_json, .{});
+        const compiled = (try compileResponseFormat(ra, parsed.value)).?;
+        var m = JsonSchemaMask.init(compiled, 0, null);
+        var buf: [64]u8 = undefined;
+
+        // Start: `{` -> `"` (required keys remain), key LCP across 4 keys is empty -> `{"`
+        const n1 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("{\"", buf[0..n1]);
+        m.onCommitted(2, buf[0..n1], false);
+
+        // After `u`, remaining keys starting with `u` are `user_name` and `user_role` -> LCP `ser_`!
+        m.onCommitted(3, "u", false);
+        const n2 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("ser_", buf[0..n2]);
+        m.onCommitted(4, buf[0..n2], false);
+
+        // After `n`, only `user_name` matches -> chains `ame":"admin_` (enum LCP)!
+        m.onCommitted(5, "n", false);
+        const n3 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("ame\":\"admin_", buf[0..n3]);
+        m.onCommitted(6, buf[0..n3], false);
+
+        // After `a`, single enum `admin_a` remains -> chains `","`!
+        m.onCommitted(7, "a", false);
+        const n4 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("\",\"", buf[0..n4]);
+        m.onCommitted(8, buf[0..n4], false);
+
+        // After `u`, only `user_role` remains -> chains `ser_role":"solo","`!
+        m.onCommitted(9, "u", false);
+        const n5 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("ser_role\":\"solo\",\"", buf[0..n5]);
+        m.onCommitted(10, buf[0..n5], false);
+
+        // After `f`, only `flag` remains -> chains `lag":`
+        m.onCommitted(11, "f", false);
+        const n6 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("lag\":", buf[0..n6]);
+        m.onCommitted(12, buf[0..n6], false);
+
+        // After `t` (boolean), forces `rue` + `,"empty":null}` in one chain!
+        m.onCommitted(13, "t", false);
+        const n7 = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("rue,\"empty\":null}", buf[0..n7]);
+        m.onCommitted(14, buf[0..n7], false);
+        try std.testing.expect(m.allowsToken(0, "", false));
+    }
+
+    // 3. Boolean `false` literal completion.
+    {
+        const rf_json =
+            \\{"type":"json_schema","json_schema":{"name":"b","schema":{"type":"boolean"}}}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, ra, rf_json, .{});
+        const compiled = (try compileResponseFormat(ra, parsed.value)).?;
+        var m = JsonSchemaMask.init(compiled, 0, null);
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), m.forcedBytes(false, &buf));
+        m.onCommitted(1, "f", false);
+        const nf = m.forcedBytes(false, &buf);
+        try std.testing.expectEqualStrings("alse", buf[0..nf]);
+    }
 }

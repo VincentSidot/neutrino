@@ -51,10 +51,10 @@ pub const InitOptions = struct {
     host_token_embd: bool = true,
     /// Batched prefill chunk size (`>= 16`, default `64`).
     max_batch_rows: u32 = glimmer.config.default_prefill_chunk,
-    /// Card-wide VRAM ceiling in MiB (`<= 22_000` recommended for desktop safety).
-    vram_ceiling_mib: u64 = 22_000,
-    /// Hard VRAM ceiling in MiB writable via `/v1/vram/policy`.
-    vram_max_mib: u64 = 22 * 1024,
+    /// Card-wide VRAM ceiling in MiB (derived from card at startup in daemon/standalone mode, `#192`).
+    vram_ceiling_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    /// Hard VRAM ceiling in MiB writable via `/v1/vram/policy` (`#192`).
+    vram_max_mib: u64 = cuda.transfer.fallback_vram_max_mib,
     /// Enable sovereign `VramArbiter` auto-governance.
     auto_vram: bool = false,
     /// Optional daemon-owned CUDA context (`ModelManagerBackend`, `#148`).
@@ -252,6 +252,7 @@ pub const GlimmerBackend = struct {
 
         const kv_bytes = vb.engine.swa_kv_bytes + vb.engine.full_kv_bytes + vb.engine.full_sink_bytes;
         const dense_bytes = vb.engine.weights_bytes + vb.engine.scratch_bytes + vb.dflash_bytes;
+        const bounds = self.activeArbiter().livePolicyBounds();
         return .{
             .max_ctx = self.adapter.eng.max_ctx,
             .prefill_rows = self.adapter.eng.max_batch_rows,
@@ -264,8 +265,8 @@ pub const GlimmerBackend = struct {
             .kv_total_tokens = self.adapter.eng.max_ctx,
             .aggregate_decode_tps = dec_tps,
             .aggregate_prefill_tps = pre_tps,
-            .auto_vram = self.base.auto_vram,
-            .vram_ceiling_mib = self.base.vram_ceiling_mib,
+            .auto_vram = bounds.auto_vram,
+            .vram_ceiling_mib = bounds.ceiling_mib,
             .kv_vram_mib = kv_bytes >> 20,
             .aux = self.activeArbiter().snapshot(),
             .vram_breakdown = .{ .dense_mib = dense_bytes >> 20, .kv_dsa_mib = kv_bytes >> 20, .hot_hit_pct = 100.0 },
@@ -409,11 +410,11 @@ pub const GlimmerBackend = struct {
                     self.base.gpa,
                     self.base.io,
                     mp,
-                    self.base.vram_ceiling_mib << 20,
+                    self.base.liveCeilingMib() << 20,
                 ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
             }
             const ve = &self.vision_enc.?;
-            ve.vram_ceiling_bytes = self.base.vram_ceiling_mib << 20;
+            ve.vram_ceiling_bytes = self.base.liveCeilingMib() << 20;
             const vis_prog: ?vision.VisionProgressHook = if (req.progress) |rp| .{
                 .ctx = rp,
                 .onProgressFn = rp.asVisionHook().onProgressFn,
@@ -507,7 +508,12 @@ pub const GlimmerBackend = struct {
         return cast(ptr).activeArbiter().statusSnapshot();
     }
     fn applyVramPolicyImpl(ptr: *anyopaque, upd: llm_backend.VramPolicyUpdate) ?vram_arbiter.StatusSnapshot {
-        return cast(ptr).base.applyVramPolicy(upd);
+        const self = cast(ptr);
+        const st = self.base.applyVramPolicy(upd);
+        if (upd.ceiling_mib != null) {
+            self.adapter.eng.vram_ceiling_bytes = self.base.liveCeilingMib() << 20;
+        }
+        return st;
     }
     fn applyVramWorkflowsImpl(ptr: *anyopaque, upd: llm_backend.VramWorkflowsUpdate) ?vram_arbiter.StatusSnapshot {
         return cast(ptr).base.applyVramWorkflows(upd);

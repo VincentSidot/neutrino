@@ -235,8 +235,17 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `VramArbiter` + daemon `cuda.Context`, complete live VRAM/RAM accounting &
    zero-alloc transition ring + SSE stream (`GET /v1/vram/status`, `GET /v1/vram/events?after=<seq>`,
    `llm.dense` + LLM host copies, `ram_used_mib`/`other_vram_mib`/`active_model`/`loading_model`,
-   `last_used_ms_ago`/`expires_in_ms`, and stale elastic slot cleanup on unload in
-   `src/serve/{vram_arbiter,vram_events}.zig`, `#174`), 3-level per-request sampling resolution
+   `last_used_ms_ago`/`expires_in_ms`, stale elastic & `vision.vit` slot cleanup on unload,
+   context-aware daemon `MemInfoHook`, deduplicated shared `image_gen` `cuModule` across `.image_models`
+   giving `256–262 MiB` idle `neutrino-serve` VRAM, single-source-of-truth persistent runtime
+   `POST /v1/vram/policy` across load/unload/swap/autoload + HTTP `507` pre-unload fit refusal
+   across `/health`, `/v1/metrics`, `/v1/capabilities`, `/v1/vram/status`, and live card-derived
+   VRAM caps `vram_max = card_total_mib - 512` / `vram_ceiling = card_total_mib - 1024`
+   (`23610` / `23098 MiB` on RTX 3090 `24122 MiB`, Qwen4 reaching `160/160` 100 % all-in-VRAM
+   `115.4 -> 126.0 -> 128.0 tok/s` `+10.8 %` at `22000/23098/23552`, zero OOM under long-prompt +
+   STT/TTS + 1 MP + `2064×2064` stress peaking at `23276`/`23344 MiB < 23610 MiB`, in
+   `src/serve/{vram_arbiter,vram_events,vram_types,model_manager}.zig` & `src/cuda/transfer.zig`,
+   `#174`, `#190`, `#191`, `#192`), 3-level per-request sampling resolution
    (`HTTP request > preset .zon .sampling/.sampling_thinking/.sampling_non_thinking > model-family × reasoning_effort`
    in `src/serve/sampling_presets.zig`, `#169`, preserving explicit `temperature: 0` greedy fast path)
    published per loaded/unloaded model under `defaults` on `GET /v1/models` (`src/serve/model_defaults.zig`,

@@ -112,6 +112,7 @@ test {
     _ = config;
     _ = daemon_config;
     _ = model_manager;
+    _ = @import("model_manager_test.zig");
     _ = log;
     _ = common;
     _ = sampler;

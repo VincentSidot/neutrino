@@ -283,6 +283,7 @@ pub const ModelOpError = error{
     LoadFailed,
     NoModelLoaded,
     CudaContextPoisoned,
+    VramLimitExceeded,
     OutOfMemory,
 };
 
@@ -404,6 +405,8 @@ pub const LlmBackend = struct {
         checkModelTarget: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!ModelTargetCheck = null,
         /// Optional release paired with `ensureModelLoaded` (`#148`).
         releaseModel: ?*const fn (ptr: *anyopaque) void = null,
+        /// Optional structured VRAM refusal details from the last failed model load (`#191`).
+        lastVramLoadRefusal: ?*const fn (ptr: *anyopaque) ?vram_arbiter.VramLoadRefusal = null,
         /// Optional dynamic hook predicate for wrapper backends (`ModelManagerBackend`, `#175`).
         hasHook: ?*const fn (ptr: *anyopaque, hook: OptionalHook) bool = null,
     };
@@ -634,6 +637,12 @@ pub const LlmBackend = struct {
         return .{ .backend = self, .active = true };
     }
 
+    /// Returns details of the most recent model-load VRAM refusal, if any (`#191`).
+    pub fn lastVramLoadRefusal(self: LlmBackend) ?vram_arbiter.VramLoadRefusal {
+        const f = self.vtable.lastVramLoadRefusal orelse return null;
+        return f(self.ptr);
+    }
+
     /// Executes a multi-client session/cache control RPC when supported.
     pub fn runControl(self: LlmBackend, op: hub_mod.ControlOp) ?hub_mod.ControlResult {
         const f = self.vtable.runControl orelse return null;
@@ -706,6 +715,7 @@ pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: hub_mod.Telemetr
         .aggregate_prefill_tps = t.aggregate_prefill_tps,
         .elastic_enabled = t.elastic_enabled,
         .auto_vram = t.auto_vram,
+        .vram_ceiling_mib = t.vram_ceiling_mib,
         .moe_vram_mib = t.moe_vram_mib,
         .moe_resident_pct = t.moe_resident_pct,
         .moe_hit_rate = t.moe_hit_rate,

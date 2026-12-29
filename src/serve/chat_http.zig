@@ -83,6 +83,7 @@ fn checkRequestKvKey(config: Config, no_disk_cache: bool, kv_key_id: ?[]const u8
 
 fn respondModelAcquireError(
     req: *std.http.Server.Request,
+    backend: LlmBackend,
     err: llm_backend.ModelOpError,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     switch (err) {
@@ -91,8 +92,26 @@ fn respondModelAcquireError(
         error.NoModelLoaded => try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)"),
         error.ModelBusy => try transport.respondError(req, .conflict, "model swap blocked by active requests"),
         error.LoadFailed => try transport.respondError(req, .internal_server_error, "failed to load requested model"),
+        error.VramLimitExceeded => {
+            var msg_buf: [320]u8 = undefined;
+            const msg = if (backend.lastVramLoadRefusal()) |ref| ref.formatMessage(&msg_buf) else "model cannot fit under the current VRAM limit";
+            try transport.respondError(req, .insufficient_storage, msg);
+        },
         error.CudaContextPoisoned => try transport.respondError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required"),
     }
+}
+
+fn writeModelAcquireSseErrorAndEnd(
+    bw: *std.http.BodyWriter,
+    backend: LlmBackend,
+    err: llm_backend.ModelOpError,
+) std.Io.Writer.Error!void {
+    if (err == error.VramLimitExceeded) {
+        var msg_buf: [320]u8 = undefined;
+        const msg = if (backend.lastVramLoadRefusal()) |ref| ref.formatMessage(&msg_buf) else "model cannot fit under the current VRAM limit";
+        return transport.writeSseErrorMessageAndEnd(bw, msg);
+    }
+    return transport.writeSseErrorAndEnd(bw, err);
 }
 
 /// Handles `POST /v1/chat/completions` (streaming SSE and non-streaming JSON,
@@ -145,7 +164,7 @@ pub fn handleChatCompletions(
 
     // Pre-validate model target before opening an early SSE stream so unknown/unloaded errors return 404/503 JSON.
     const model_target = backend.checkModelTarget(payload.model) catch |err| {
-        try respondModelAcquireError(req, err);
+        try respondModelAcquireError(req, backend, err);
         return;
     };
 
@@ -261,13 +280,13 @@ pub fn handleChatCompletions(
     const model_lease = backend.ensureModelLoadedWithProgress(payload.model, &req_prog) catch |err| {
         req_prog.setSink(null);
         if (bw_storage) |*ebw| {
-            transport.writeSseErrorAndEnd(ebw, err) catch {
+            writeModelAcquireSseErrorAndEnd(ebw, backend, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
             };
             return;
         }
-        try respondModelAcquireError(req, err);
+        try respondModelAcquireError(req, backend, err);
         return;
     };
     defer model_lease.release();
@@ -546,7 +565,7 @@ pub fn handleCompletions(
     const include_progress = is_stream and openai.wantsStreamProgress(payload.stream_options);
 
     const model_target = backend.checkModelTarget(payload.model) catch |err| {
-        try respondModelAcquireError(req, err);
+        try respondModelAcquireError(req, backend, err);
         return;
     };
 
@@ -619,13 +638,13 @@ pub fn handleCompletions(
     const model_lease = backend.ensureModelLoadedWithProgress(payload.model, &req_prog) catch |err| {
         req_prog.setSink(null);
         if (bw_storage) |*ebw| {
-            transport.writeSseErrorAndEnd(ebw, err) catch {
+            writeModelAcquireSseErrorAndEnd(ebw, backend, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
             };
             return;
         }
-        try respondModelAcquireError(req, err);
+        try respondModelAcquireError(req, backend, err);
         return;
     };
     defer model_lease.release();

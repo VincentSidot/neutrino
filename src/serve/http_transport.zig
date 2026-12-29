@@ -530,23 +530,9 @@ pub fn respondJsonError(
     try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
 }
 
-/// Emits a terminal SSE error event followed by `data: [DONE]` and ends the chunked stream (`#51`).
-pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: anyerror) std.Io.Writer.Error!void {
-    const msg = switch (err) {
-        error.ContextExceeded => "prompt exceeds max_ctx",
-        error.EmptyPrompt => "empty prompt",
-        error.UnknownModel => "unknown model",
-        error.NoModelLoaded => "no model loaded (use POST /v1/models/load)",
-        error.ModelBusy => "model swap blocked by active requests",
-        error.LoadFailed => "failed to load requested model",
-        error.CudaContextPoisoned => "cuda_context_poisoned: GPU context faulted; daemon restart required",
-        error.InvalidRole => "unsupported message role for this chat template",
-        error.UnsupportedTools => "tools are not supported by this model's chat template",
-        error.TokenizeFailed => "failed to tokenize prompt",
-        error.VisionNotConfigured => "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>",
-        else => "generation failed",
-    };
-    var buf: [256]u8 = undefined;
+/// Emits a terminal SSE error event with an explicit message followed by `data: [DONE]` (`#191`).
+pub fn writeSseErrorMessageAndEnd(bw: *std.http.BodyWriter, msg: []const u8) std.Io.Writer.Error!void {
+    var buf: [512]u8 = undefined;
     const event = std.mem.print(
         &buf,
         "data: {{\"error\":{{\"message\":\"{s}\",\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
@@ -556,6 +542,26 @@ pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: anyerror) std.Io.Write
     try bw.writer.flush();
     try bw.flush();
     try bw.end();
+}
+
+/// Emits a terminal SSE error event followed by `data: [DONE]` and ends the chunked stream (`#51`).
+pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: anyerror) std.Io.Writer.Error!void {
+    const msg = switch (err) {
+        error.ContextExceeded => "prompt exceeds max_ctx",
+        error.EmptyPrompt => "empty prompt",
+        error.UnknownModel => "unknown model",
+        error.NoModelLoaded => "no model loaded (use POST /v1/models/load)",
+        error.ModelBusy => "model swap blocked by active requests",
+        error.LoadFailed => "failed to load requested model",
+        error.VramLimitExceeded => "model cannot fit under the current VRAM limit",
+        error.CudaContextPoisoned => "cuda_context_poisoned: GPU context faulted; daemon restart required",
+        error.InvalidRole => "unsupported message role for this chat template",
+        error.UnsupportedTools => "tools are not supported by this model's chat template",
+        error.TokenizeFailed => "failed to tokenize prompt",
+        error.VisionNotConfigured => "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>",
+        else => "generation failed",
+    };
+    try writeSseErrorMessageAndEnd(bw, msg);
 }
 
 test "security validators block DNS rebinding, cross-origin control, non-JSON POST, and bad Bearer (#44)" {

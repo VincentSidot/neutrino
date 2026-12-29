@@ -106,6 +106,7 @@ pub fn handleHealth(
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const active_model = backend.modelName();
     const t = backend.telemetry();
+    const hard_ceiling_mib: u64 = if (backend.arbiter()) |a| a.livePolicyBounds().hard_ceiling_mib else t.vram_ceiling_mib;
     const ram = readSystemRamMib(io);
     var sfa = transport.StackFallback(2048).init(gpa);
     const a = sfa.allocator();
@@ -122,7 +123,7 @@ pub fn handleHealth(
             "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
             "\"kv_vram_mib\":{d},\"kv_host_mib\":{d}," ++
             "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2},\"aggregate_prefill_tps\":{d:.1}," ++
-            "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d},\"moe_host_mib\":{d}," ++
+            "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"hard_ceiling_mib\":{d},\"moe_vram_mib\":{d},\"moe_host_mib\":{d}," ++
             "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{},",
         .{
             t.max_ctx,
@@ -144,6 +145,7 @@ pub fn handleHealth(
             t.elastic_enabled,
             t.auto_vram,
             t.vram_ceiling_mib,
+            hard_ceiling_mib,
             t.moe_vram_mib,
             t.moe_host_mib,
             t.moe_resident_pct,
@@ -218,6 +220,7 @@ pub fn handleModels(
 
 fn respondControlModelOpError(
     req: *std.http.Server.Request,
+    backend: LlmBackend,
     err: llm_backend.ModelOpError,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     switch (err) {
@@ -227,6 +230,11 @@ fn respondControlModelOpError(
         error.NoModelLoaded => try transport.respondControlError(req, .service_unavailable, "no model currently loaded"),
         error.LoadFailed => try transport.respondControlError(req, .internal_server_error, "failed to load model"),
         error.CudaContextPoisoned => try transport.respondControlError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required"),
+        error.VramLimitExceeded => {
+            var msg_buf: [320]u8 = undefined;
+            const msg = if (backend.lastVramLoadRefusal()) |ref| ref.formatMessage(&msg_buf) else "model cannot fit under the current VRAM limit";
+            try transport.respondControlError(req, .insufficient_storage, msg);
+        },
     }
 }
 
@@ -254,7 +262,7 @@ pub fn handleModelLoad(
     }
 
     backend.loadModel(parsed.value.model) catch |err| {
-        try respondControlModelOpError(req, err);
+        try respondControlModelOpError(req, backend, err);
         return;
     };
 
@@ -299,7 +307,7 @@ pub fn handleModelUnload(
     }
 
     backend.unloadModel(target_model, force) catch |err| {
-        try respondControlModelOpError(req, err);
+        try respondControlModelOpError(req, backend, err);
         return;
     };
 

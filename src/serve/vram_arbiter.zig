@@ -74,40 +74,14 @@ pub const Snapshot = types.Snapshot;
 pub const StatusSnapshot = types.StatusSnapshot;
 /// Result of one `tickAutoVram` periodic governance cycle.
 pub const AutoVramTickResult = types.AutoVramTickResult;
+/// Live policy bounds snapshot read atomically from `VramArbiter` (`#191`).
+pub const PolicyBounds = types.PolicyBounds;
+/// Structured refusal diagnostics when a model cannot fit under the live VRAM limit (`#191`).
+pub const VramLoadRefusal = types.VramLoadRefusal;
+/// Probes live GPU `card_total_mib` from CUDA (`#192`).
+pub const probeCardTotalMib = cuda.transfer.probeCardTotalMib;
 
-const ResourceSlot = struct {
-    registered: bool = false,
-    state: Residency = .cold,
-    mode: ResourceMode = .auto,
-    pinned_bytes: u64 = 0,
-    typical_vram_bytes: u64 = 0,
-    vram_bytes: u64 = 0,
-    idle_ttl_ms: u64 = 0,
-    reload_cost_ms: f32 = 40.0,
-    streaming_fallback_bytes: u64 = 0,
-    last_used_ms: i64 = 0,
-    active_leases: u32 = 0,
-    total_reloads: u64 = 0,
-    total_evictions: u64 = 0,
-    ewma_freq: f32 = 0.25,
-    evict_ctx: ?*anyopaque = null,
-    evictFn: ?EvictFn = null,
-    evictPinnedFn: ?EvictPinnedFn = null,
-    preloadFn: ?PreloadFn = null,
-    preloadAsyncFn: ?PreloadAsyncFn = null,
-    in_flight_preload: bool = false,
-    preload_gen: u64 = 0,
-
-    fn gdsfScore(self: ResourceSlot) f32 {
-        const vram_mib: f32 = @max(1.0, @as(f32, @floatFromInt(self.vram_bytes >> 20)));
-        return (self.ewma_freq * @max(1.0, self.reload_cost_ms)) / vram_mib;
-    }
-
-    fn pinnedGdsfScore(self: ResourceSlot) f32 {
-        const pin_mib: f32 = @max(1.0, @as(f32, @floatFromInt(self.pinned_bytes >> 20)));
-        return (self.ewma_freq * @max(1.0, self.reload_cost_ms)) / pin_mib;
-    }
-};
+const ResourceSlot = types.ResourceSlot;
 
 /// Thread-safe sovereign GPU VRAM & Pinned-RAM orchestrator (`#88`).
 pub const VramArbiter = struct {
@@ -191,7 +165,7 @@ pub const VramArbiter = struct {
         return .{
             .io = io,
             .vram_ceiling_mib = vram_ceiling_mib,
-            .hard_ceiling_mib = @max(vram_ceiling_mib, 22 * 1024),
+            .hard_ceiling_mib = @max(vram_ceiling_mib, cuda.transfer.fallback_vram_max_mib),
         };
     }
 
@@ -219,11 +193,41 @@ pub const VramArbiter = struct {
         self.low_water_since_ms = null;
     }
 
-    /// Attaches or clears the live card VRAM probe (pass `defaultCudaMemInfoHook()` on GPU).
+    /// Attaches or clears the live card VRAM probe (prefer `cudaContextMemInfoHook` on GPU, `#190`).
     pub fn setMemInfoHook(self: *VramArbiter, hook: ?MemInfoHook) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.mem_info = hook;
+    }
+
+    /// Atomically replaces the active `MemInfoHook` and returns the previous hook (`#190`).
+    pub fn swapMemInfoHook(self: *VramArbiter, hook: ?MemInfoHook) ?MemInfoHook {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const prev = self.mem_info;
+        self.mem_info = hook;
+        return prev;
+    }
+
+    /// Refreshes cached `last_card_used_mib` / `last_card_total_mib` from the active `MemInfoHook` (`#190`).
+    pub fn refreshCardMem(self: *VramArbiter) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        _ = self.queryCardMemLocked();
+    }
+
+    /// Returns the live runtime VRAM policy bounds (`#191`: single source of truth across routes and loads).
+    pub fn livePolicyBounds(self: *VramArbiter) PolicyBounds {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return .{
+            .ceiling_mib = self.vram_ceiling_mib,
+            .hard_ceiling_mib = self.hard_ceiling_mib,
+            .auto_vram = self.auto_vram_enabled,
+            .moe_min_mib = self.moe_min_mib,
+            .kv_hot_min_mib = self.kv_hot_min_mib,
+            .max_pinned_mib = self.max_pinned_mib,
+        };
     }
 
     /// Attaches or clears a custom host RAM probe (defaults to `/proc/meminfo` when `null`, `#174`).
@@ -244,8 +248,8 @@ pub const VramArbiter = struct {
     pub fn setModelState(self: *VramArbiter, active_model: ?[]const u8, loading_model: ?[]const u8) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        copyFixedLabel(&self.active_model_buf, &self.active_model_len, active_model);
-        copyFixedLabel(&self.loading_model_buf, &self.loading_model_len, loading_model);
+        types.copyFixedLabel(&self.active_model_buf, &self.active_model_len, active_model);
+        types.copyFixedLabel(&self.loading_model_buf, &self.loading_model_len, loading_model);
     }
 
     /// Reads buffered transition events with `seq > after_seq` (non-blocking, `#174`).
@@ -276,7 +280,20 @@ pub const VramArbiter = struct {
         }
     }
 
-    /// Returns a production `MemInfoHook` backed by `cuda.memInfo()`.
+    /// Returns a context-aware `MemInfoHook` that binds `ctx_ptr.*` before `cuda.memInfo()` (`#190`).
+    pub fn cudaContextMemInfoHook(ctx_ptr: *const cuda.Context) MemInfoHook {
+        const adapter = struct {
+            fn query(raw: *anyopaque) ?CardMemSample {
+                const c: *const cuda.Context = @ptrCast(@alignCast(raw));
+                c.setCurrent() catch return null;
+                const mi = cuda.memInfo() catch return null;
+                return .{ .used_mib = mi.used() >> 20, .total_mib = mi.total >> 20 };
+            }
+        };
+        return .{ .ctx = @constCast(ctx_ptr), .queryFn = adapter.query };
+    }
+
+    /// Returns a production `MemInfoHook` backed by bare `cuda.memInfo()`.
     pub fn defaultCudaMemInfoHook() MemInfoHook {
         const adapter = struct {
             // zlinter-disable-next-line no_host_global_vars - Stateless non-null ctx sentinel for C-style MemInfoHook vtable
@@ -346,10 +363,13 @@ pub const VramArbiter = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const s = &self.slots[@backingInt(res)];
+        const keep_mode = if (s.mode_override) s.mode else cfg.mode;
+        const keep_override = s.mode_override;
         s.* = .{
             .registered = true,
             .state = cfg.initial_state,
-            .mode = cfg.mode,
+            .mode = keep_mode,
+            .mode_override = keep_override,
             .pinned_bytes = cfg.pinned_bytes,
             .typical_vram_bytes = cfg.typical_vram_bytes,
             .vram_bytes = 0,
@@ -375,13 +395,22 @@ pub const VramArbiter = struct {
         self.unregisterResource(kind.toResourceId());
     }
 
-    /// Unregisters an atomic `ResourceId` and allows MoE to regrow if VRAM was freed.
+    /// Unregisters an atomic `ResourceId`, emitting a `.cold` transition event (`#190`),
+    /// preserving any user-overridden `mode` (`#191`), and allowing MoE regrowth if VRAM was freed.
     pub fn unregisterResource(self: *VramArbiter, res: ResourceId) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const s = &self.slots[@backingInt(res)];
+        const prev = s.state;
         const had_vram = s.vram_bytes > 0;
-        s.* = .{};
+        const saved_mode = s.mode;
+        const saved_override = s.mode_override;
+        const now_ms = monotonicMs(self.io);
+        s.* = .{ .mode = saved_mode, .mode_override = saved_override };
+        if (prev != .cold) {
+            const cause: EventCause = if (self.swap_in_progress) .swap else .unload;
+            self.pushEventLocked(res, prev, .cold, 0, 0, cause, now_ms);
+        }
         if (had_vram) self.regrowMoeToCeilingLocked(true);
     }
 
@@ -613,6 +642,7 @@ pub const VramArbiter = struct {
     pub fn setResourceMode(self: *VramArbiter, res: ResourceId, mode: ResourceMode) void {
         self.mu.lockUncancelable(self.io);
         self.slots[@backingInt(res)].mode = mode;
+        self.slots[@backingInt(res)].mode_override = true;
         const should_evict = (mode == .off or mode == .ephemeral) and
             self.slots[@backingInt(res)].active_leases == 0 and
             (self.slots[@backingInt(res)].state == .gpu_resident or self.slots[@backingInt(res)].state == .reclaimable);
@@ -650,50 +680,33 @@ pub const VramArbiter = struct {
     /// Applies a named workload preset (`"auto"`, `"voice"`, `"code"`, `"image"`).
     pub fn applyPreset(self: *VramArbiter, preset: []const u8) bool {
         self.mu.lockUncancelable(self.io);
-        if (std.mem.eql(u8, preset, "auto")) {
-            for (&self.slots) |*s| s.mode = .auto;
-            self.moe_min_mib = 0;
-            self.predictor.clearWorkflows(false);
-            self.mu.unlock(self.io);
-            return true;
+        const kind = types.applySlotPreset(&self.slots, preset);
+        switch (kind) {
+            .unknown => {
+                self.mu.unlock(self.io);
+                return false;
+            },
+            .auto => {
+                self.moe_min_mib = 0;
+                self.predictor.clearWorkflows(false);
+                self.mu.unlock(self.io);
+                return true;
+            },
+            .voice, .image => {
+                self.predictor.clearWorkflows(false);
+                _ = self.predictor.applyPresetWorkflow(preset);
+                self.mu.unlock(self.io);
+                return true;
+            },
+            .code => {
+                self.predictor.clearWorkflows(false);
+                self.mu.unlock(self.io);
+                inline for (.{ ResourceId.audio_stt, ResourceId.audio_tts, ResourceId.audio_jev, ResourceId.image_te, ResourceId.image_dit, ResourceId.image_vae }) |r| {
+                    _ = self.evictResource(r);
+                }
+                return true;
+            },
         }
-        if (std.mem.eql(u8, preset, "voice")) {
-            for (&self.slots) |*s| s.mode = .auto;
-            self.slots[@backingInt(ResourceId.audio_stt)].mode = .pinned;
-            self.slots[@backingInt(ResourceId.audio_tts)].mode = .pinned;
-            self.slots[@backingInt(ResourceId.audio_jev)].mode = .pinned;
-            self.slots[@backingInt(ResourceId.image_te)].mode = .ephemeral;
-            self.slots[@backingInt(ResourceId.image_dit)].mode = .ephemeral;
-            self.slots[@backingInt(ResourceId.image_vae)].mode = .ephemeral;
-            self.predictor.clearWorkflows(false);
-            _ = self.predictor.applyPresetWorkflow("voice");
-            self.mu.unlock(self.io);
-            return true;
-        }
-        if (std.mem.eql(u8, preset, "code")) {
-            for (&self.slots) |*s| s.mode = .ephemeral;
-            self.slots[@backingInt(ResourceId.llm_moe)].mode = .pinned;
-            self.slots[@backingInt(ResourceId.llm_kv_hot)].mode = .pinned;
-            self.predictor.clearWorkflows(false);
-            self.mu.unlock(self.io);
-            // Reclaim any idle audio/image resources immediately for maximum MoE residency.
-            inline for (.{ ResourceId.audio_stt, ResourceId.audio_tts, ResourceId.audio_jev, ResourceId.image_te, ResourceId.image_dit, ResourceId.image_vae }) |r| {
-                _ = self.evictResource(r);
-            }
-            return true;
-        }
-        if (std.mem.eql(u8, preset, "image")) {
-            for (&self.slots) |*s| s.mode = .auto;
-            self.slots[@backingInt(ResourceId.image_te)].mode = .ephemeral;
-            self.slots[@backingInt(ResourceId.image_dit)].mode = .ephemeral;
-            self.slots[@backingInt(ResourceId.image_vae)].mode = .ephemeral;
-            self.predictor.clearWorkflows(false);
-            _ = self.predictor.applyPresetWorkflow("image");
-            self.mu.unlock(self.io);
-            return true;
-        }
-        self.mu.unlock(self.io);
-        return false;
     }
 
     /// Replaces or appends declarative workflow rules (`POST /v1/vram/workflows`).
@@ -1479,17 +1492,6 @@ pub const VramArbiter = struct {
     }
 };
 
-fn copyFixedLabel(dst: *[128]u8, dst_len: *u8, src: ?[]const u8) void {
-    if (src) |s| {
-        const n = @min(s.len, dst.len);
-        @memcpy(dst[0..n], s[0..n]);
-        dst_len.* = @intCast(n);
-    } else {
-        dst_len.* = 0;
-    }
-}
-
 fn monotonicMs(io: std.Io) i64 {
-    const ts = std.Io.Clock.awake.now(io);
-    return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+    return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
 }

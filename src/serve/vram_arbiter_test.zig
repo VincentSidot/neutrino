@@ -517,3 +517,40 @@ test "VramArbiter setGrowHold inhibits MoE regrowth between stages while still a
     try std.testing.expect(card.grow_count >= 1);
     try std.testing.expect(card.moe_mib > moe_after_s1);
 }
+
+test "unregister(.vision) clears pinned_host, emits unload EventRing transition, and preserves mode override (#190, #191)" {
+    const io = std.testing.io;
+    var arb = VramArbiter.init(io, 22_000);
+    arb.setResourceMode(.vision_vit, .off);
+    arb.register(.vision, .{
+        .initial_state = .pinned_host,
+        .mode = .ephemeral,
+        .pinned_bytes = 454 << 20,
+        .idle_ttl_ms = 0,
+    });
+
+    const before = arb.statusSnapshot();
+    const vis_before = before.resources[@backingInt(ResourceId.vision_vit)];
+    try std.testing.expect(vis_before.registered);
+    try std.testing.expectEqual(Residency.pinned_host, vis_before.state);
+    try std.testing.expectEqual(vram_arbiter.ResourceMode.off, vis_before.mode);
+    try std.testing.expectEqual(@as(u64, 454), before.total_pinned_mib);
+
+    arb.unregister(.vision);
+    const after = arb.statusSnapshot();
+    const vis_after = after.resources[@backingInt(ResourceId.vision_vit)];
+    try std.testing.expect(!vis_after.registered);
+    try std.testing.expectEqual(Residency.cold, vis_after.state);
+    try std.testing.expectEqual(@as(u64, 0), vis_after.pinned_bytes);
+    try std.testing.expectEqual(@as(u64, 0), after.total_pinned_mib);
+    try std.testing.expectEqual(vram_arbiter.ResourceMode.off, vis_after.mode);
+
+    var evs: [8]vram_arbiter.VramEvent = undefined;
+    const rd = arb.readEventsAfter(0, &evs);
+    try std.testing.expect(rd.count >= 1);
+    const last = evs[rd.count - 1];
+    try std.testing.expectEqual(ResourceId.vision_vit, last.resource);
+    try std.testing.expectEqual(Residency.pinned_host, last.from);
+    try std.testing.expectEqual(Residency.cold, last.to);
+    try std.testing.expectEqual(vram_arbiter.EventCause.unload, last.cause);
+}

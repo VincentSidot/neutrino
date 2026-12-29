@@ -222,6 +222,8 @@ pub const SingleSlotBase = struct {
     model_name: []u8,
     vram_ceiling_mib: u64,
     auto_vram: bool,
+    prev_mem_info: ?vram_arbiter.MemInfoHook = null,
+    has_attached_mem_info: bool = false,
     engine_mu: std.Io.Mutex = .init,
     stats_mu: std.Io.Mutex = .init,
     cached_kv_used: u64 = 0,
@@ -274,6 +276,16 @@ pub const SingleSlotBase = struct {
         return self.ext_arbiter orelse &self.arbiter;
     }
 
+    /// Returns the live runtime VRAM ceiling in MiB from the active `VramArbiter` (`#191`).
+    pub fn liveCeilingMib(self: *SingleSlotBase) u64 {
+        return self.activeArbiter().livePolicyBounds().ceiling_mib;
+    }
+
+    /// Returns the live runtime `auto_vram` flag from the active `VramArbiter` (`#191`).
+    pub fn liveAutoVram(self: *SingleSlotBase) bool {
+        return self.activeArbiter().livePolicyBounds().auto_vram;
+    }
+
     /// Registers an ephemeral `0 MiB`-at-rest `.vision` engine with the active `VramArbiter`.
     pub fn registerEphemeralVision(self: *SingleSlotBase, typical_vram_bytes: u64) void {
         self.activeArbiter().register(.vision, .{
@@ -285,23 +297,28 @@ pub const SingleSlotBase = struct {
         });
     }
 
-    /// Binds `queryCardMemHook` to the active `VramArbiter` so telemetry reads this CUDA context.
+    /// Binds `queryCardMemHook` to the active `VramArbiter` so telemetry reads this CUDA context (`#190`).
+    /// Saves any prior daemon hook so `detachArbiterHooks` restores it cleanly without losing context binding.
     pub fn attachMemInfoHook(self: *SingleSlotBase) void {
-        self.activeArbiter().setMemInfoHook(.{
+        self.prev_mem_info = self.activeArbiter().swapMemInfoHook(.{
             .ctx = self,
             .queryFn = queryCardMemHook,
         });
+        self.has_attached_mem_info = true;
     }
 
-    /// Restores generic `VramArbiter` hooks before freeing the owning backend (`#174`).
+    /// Restores prior `VramArbiter` hooks and clears `.vision` before freeing the owning backend (`#174`, `#190`).
     pub fn detachArbiterHooks(self: *SingleSlotBase, clear_elastic: bool) void {
         const arb = self.activeArbiter();
         if (clear_elastic) arb.setElasticHook(null);
         arb.setKvElasticHook(null);
         arb.setLlmFootprintHook(null);
+        arb.unregister(.vision);
         arb.setModelState(null, null);
-        if (self.ext_arbiter != null) {
-            arb.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+        if (self.has_attached_mem_info) {
+            arb.setMemInfoHook(self.prev_mem_info);
+            self.prev_mem_info = null;
+            self.has_attached_mem_info = false;
         }
     }
 

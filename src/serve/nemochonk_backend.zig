@@ -63,10 +63,10 @@ pub const InitOptions = struct {
     mtp_depth: u32 = 2,
     /// Batched prefill chunk cap (`0` = default `512`).
     prefill_chunk: u32 = 0,
-    /// Card-wide VRAM ceiling in MiB (`<= 22_000` recommended for Hyprland desktop safety).
-    vram_ceiling_mib: u64 = 22_000,
-    /// Hard VRAM ceiling in MiB writable via `/v1/vram/policy`.
-    vram_max_mib: u64 = 22 * 1024,
+    /// Card-wide VRAM ceiling in MiB (derived from card at startup in daemon/standalone mode, `#192`).
+    vram_ceiling_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    /// Hard VRAM ceiling in MiB writable via `/v1/vram/policy` (`#192`).
+    vram_max_mib: u64 = cuda.transfer.fallback_vram_max_mib,
     /// Optional hot-expert slab VRAM budget in MiB (`0` = auto up to `13_500 MiB` under ceiling).
     hot_expert_budget_mib: u64 = 0,
     /// Number of AVX2 CPU cold-expert threads (`0` = auto).
@@ -161,7 +161,7 @@ pub const NemoChonkBackend = struct {
         const hot_budget: u32 = if (opts.hot_expert_budget_mib > 0)
             @intCast(@min(opts.hot_expert_budget_mib, std.math.maxInt(u32)))
         else
-            15_500;
+            65_535;
 
         const skip_native_mtp = opts.disable_native_mtp or (opts.dflash_path != null);
         var adapter = try ServeAdapter.init(gpa, io, opts.model_dir, .{
@@ -169,6 +169,10 @@ pub const NemoChonkBackend = struct {
             .max_ctx = opts.max_ctx,
             .kv_mode = opts.kv_mode, // null = auto: F16 <= 64k, SealKV-Q4_1 > 64k (1M all-in-VRAM!)
             .hot_expert_budget_mib = hot_budget,
+            // Reserve 896 MiB on top of hybrid_moe_swap's 640 MiB (1536 MiB total below
+            // vram_ceiling) so long-prompt PrefillWorkspace + concurrent STT + cold TTS fit
+            // during an active NemoChonk turn without stalling TTS on `engine_mu` (#192).
+            .slab_extra_headroom_mib = 896,
             .cold_policy = opts.cold_policy,
             .cpu_threads = opts.cpu_threads,
             .enable_promotion = true,
@@ -384,6 +388,7 @@ pub const NemoChonkBackend = struct {
         else
             0.0;
 
+        const bounds = self.activeArbiter().livePolicyBounds();
         return .{
             .max_ctx = self.adapter.eng.cfg.max_ctx,
             .prefill_rows = self.adapter.prefill_chunk,
@@ -398,8 +403,8 @@ pub const NemoChonkBackend = struct {
             .aggregate_decode_tps = dec_tps,
             .aggregate_prefill_tps = pre_tps,
             .elastic_enabled = true,
-            .auto_vram = self.base.auto_vram,
-            .vram_ceiling_mib = self.base.vram_ceiling_mib,
+            .auto_vram = bounds.auto_vram,
+            .vram_ceiling_mib = bounds.ceiling_mib,
             .moe_vram_mib = vb.hot_slabs_mib,
             .moe_host_mib = vb.cold_mmap_mib,
             .kv_vram_mib = vb.kv_dsa_mib,
@@ -639,14 +644,12 @@ pub const NemoChonkBackend = struct {
         const self = cast(ptr);
         const t0 = std.Io.Clock.awake.now(self.base.io).nanoseconds;
         const arb = self.activeArbiter();
-        if (req.vram_ceiling_mib) |c| {
-            self.base.vram_ceiling_mib = @min(c, arb.hard_ceiling_mib);
-        }
-        if (req.auto_vram) |av| {
-            self.base.auto_vram = av;
-        }
         if (req.vram_ceiling_mib != null or req.auto_vram != null) {
             arb.setBounds(req.vram_ceiling_mib, null, null, null, req.auto_vram);
+            const live = arb.livePolicyBounds();
+            self.base.vram_ceiling_mib = live.ceiling_mib;
+            self.base.auto_vram = live.auto_vram;
+            self.adapter.eng.cfg.vram_ceiling_bytes = live.ceiling_mib << 20;
         }
         const target_moe = llm_backend.resolveTargetMoeMib(req, self.adapter.maxHotSlabsMib());
         if (target_moe) |m| {
@@ -672,7 +675,12 @@ pub const NemoChonkBackend = struct {
     }
 
     fn applyVramPolicyImpl(ptr: *anyopaque, upd: llm_backend.VramPolicyUpdate) ?vram_arbiter.StatusSnapshot {
-        return cast(ptr).base.applyVramPolicy(upd);
+        const self = cast(ptr);
+        const st = self.base.applyVramPolicy(upd);
+        if (upd.ceiling_mib != null) {
+            self.adapter.eng.cfg.vram_ceiling_bytes = self.base.liveCeilingMib() << 20;
+        }
+        return st;
     }
 
     fn applyVramWorkflowsImpl(ptr: *anyopaque, upd: llm_backend.VramWorkflowsUpdate) ?vram_arbiter.StatusSnapshot {
@@ -744,7 +752,7 @@ pub const NemoChonkBackend = struct {
                         self.base.io,
                         &self.pixtral_enc,
                         self.model_dir,
-                        self.base.vram_ceiling_mib,
+                        self.base.liveCeilingMib(),
                         &self.tok,
                         self.maxContext(),
                         self.adapter.eng.stream,
@@ -919,7 +927,7 @@ pub const NemoChonkBackend = struct {
             ra,
             &self.pixtral_enc,
             self.model_dir,
-            self.base.vram_ceiling_mib,
+            self.base.liveCeilingMib(),
             &self.tok,
             &self.adapter,
             images,
@@ -1003,7 +1011,7 @@ pub const NemoChonkBackend = struct {
                 self.base.io,
                 &self.pixtral_enc,
                 self.model_dir,
-                self.base.vram_ceiling_mib,
+                self.base.liveCeilingMib(),
                 &self.tok,
                 self.maxContext(),
                 self.adapter.eng.stream,

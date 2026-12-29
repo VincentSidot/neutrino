@@ -45,6 +45,7 @@ const AuxEngines = struct {
     tts_backend: ?audio.TtsBackend = null,
     jev_engine: ?audio.jev.engine.JevEngine = null,
     jev_backend: ?audio.DecideBackend = null,
+    image_shared_fns: ?image_gen.KernelFns = null,
     image_pipes: [serve.image_http.max_image_backends]?image_gen.AutoPipeline = @splat(null),
     image_backends: [serve.image_http.max_image_backends]?image_gen.ImageGenBackend = @splat(null),
     image_count: usize = 0,
@@ -61,6 +62,10 @@ const AuxEngines = struct {
         while (i > 0) {
             i -= 1;
             if (self.image_pipes[i]) |*p| p.deinit(gpa);
+        }
+        if (self.image_shared_fns) |*fns| {
+            fns.unload();
+            self.image_shared_fns = null;
         }
         if (self.jev_engine) |*e| e.deinit();
         if (self.tts_engine) |*e| e.deinit();
@@ -87,6 +92,9 @@ const AuxEngines = struct {
         const is_turbo_guess = image_gen.schedule.isTurboName(entry.dit);
         const is_ideo_guess = std.mem.find(u8, entry.dit, "ideogram") != null;
         const lims = serve.image_config.resolvePipelineLimits(is_ideo_guess, is_turbo_guess, entry.steps, entry.guidance) catch return error.InvalidConfig;
+        if (self.image_shared_fns == null) {
+            self.image_shared_fns = try image_gen.KernelFns.load(image_gen_kernel_image);
+        }
         self.image_pipes[slot] = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
             .dit_path = entry.dit,
             .te_path = tp,
@@ -97,6 +105,7 @@ const AuxEngines = struct {
             .guidance_limits = if (entry.guidance != null) lims.guidance else null,
             .vram_ceiling_bytes = vram_max * (1 << 20),
             .vram_hooks = arbiter.asResourceHook(.image_gen),
+            .shared_fns = self.image_shared_fns,
         });
         if (!registered.*) {
             arbiter.register(.image_gen, .{
@@ -349,10 +358,12 @@ pub fn main(init: std.process.Init) Error!void {
             serve.daemon_config.printModelCatalog(io, &loaded_daemon.?);
             return;
         }
+        // Derive default `vram_max` / `vram_ceiling` from the live GPU card total (`#192`).
+        loaded_daemon.?.daemon.applyCardVramLimits(serve.vram_arbiter.probeCardTotalMib());
         const d = loaded_daemon.?.daemon;
         if (d.log_level) |spec| try serve.log.configure(spec, no_color);
         log.info(
-            "starting Neutrino Unified AI Daemon from {s} ({d} preset(s) in {s}, idle_unload={d}s, autoload={}, vram_ceiling={d} MiB)",
+            "starting Neutrino Unified AI Daemon from {s} ({d} preset(s) in {s}, idle_unload={d}s, autoload={}, vram_ceiling={d} MiB, vram_max={d} MiB)",
             .{
                 loaded_daemon.?.daemon_path,
                 loaded_daemon.?.models.len,
@@ -360,6 +371,7 @@ pub fn main(init: std.process.Init) Error!void {
                 d.idle_unload_s,
                 d.autoload_on_request,
                 d.vram_ceiling,
+                d.vram_max,
             },
         );
 
@@ -432,6 +444,7 @@ pub fn main(init: std.process.Init) Error!void {
         }
         loaded_single = loaded;
         cfg = loaded_single.?.config;
+        cfg.applyCardVramLimits(serve.vram_arbiter.probeCardTotalMib());
         if (cfg.log_level) |spec| {
             try serve.log.configure(spec, no_color);
         }
@@ -559,7 +572,7 @@ pub fn main(init: std.process.Init) Error!void {
             .elastic_policy = cfg.vram_policy,
             .hybrid_cpu_moe = cfg.hybrid_cpu_moe,
             .hybrid_cpu_threads = cfg.hybrid_cpu_threads,
-            .vram_limit = cfg.vram_max * (1 << 20),
+            .vram_limit = cfg.vram_ceiling * (1 << 20),
             .mmproj_path = cfg.mmproj,
             .vision_kernel_image = if (cfg.mmproj != null) vision_kernel_image else null,
             .kv_disk_dir = cfg.kv_disk_dir,

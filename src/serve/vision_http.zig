@@ -447,6 +447,12 @@ pub fn handleScoreBackend(
             try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)");
             return;
         },
+        error.VramLimitExceeded => {
+            var msg_buf: [320]u8 = undefined;
+            const msg = if (backend.lastVramLoadRefusal()) |ref| ref.formatMessage(&msg_buf) else "model cannot fit under the current VRAM limit";
+            try transport.respondError(req, .insufficient_storage, msg);
+            return;
+        },
         error.CudaContextPoisoned => {
             try transport.respondError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required");
             return;

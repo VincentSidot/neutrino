@@ -35,8 +35,8 @@ pub const Config = struct {
     /// VRAM every 200 ms and adapts elastic MoE slabs to keep total card VRAM
     /// right below `vram_high_water_mib`.
     auto_vram: bool = false,
-    vram_high_water_mib: u64 = 22_000,
-    vram_low_water_mib: u64 = 21_200,
+    vram_high_water_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    vram_low_water_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib - 800,
     vram_step_mib: u64 = 520,
     vram_grow_cooldown_ms: u64 = 2_000,
     /// Optional directory serving `ui.html` and `metrics.html` directly from disk
@@ -44,8 +44,8 @@ pub const Config = struct {
     ui_dir: ?[]const u8 = null,
     /// Optional Bearer token required on all `/v1/*` endpoints (`--api-key`, `#44`).
     api_key: ?[]const u8 = null,
-    /// Hard safety cap on card VRAM ceiling writable via `/v1/vram/budget` (`#44`).
-    max_vram_ceiling_mib: u64 = 22 * 1024,
+    /// Hard safety cap on card VRAM ceiling writable via `/v1/vram/budget` (`#44`, `#192`).
+    max_vram_ceiling_mib: u64 = cuda.transfer.fallback_vram_max_mib,
     /// Maximum concurrent live TCP connections in multi-client mode (`#50`).
     max_connections: u32 = 64,
     /// Socket read timeout in seconds for idle/slow clients (`#50`).
@@ -361,13 +361,18 @@ pub const MultiClientHub = struct {
         const ps = sched.poolStats();
         const es = sched.elasticStats();
         const arb = sched.activeArbiter();
-        arb.configureAutoVram(
-            config.auto_vram and es != null,
-            config.vram_high_water_mib,
-            config.max_vram_ceiling_mib,
-            config.vram_step_mib,
-            config.vram_grow_cooldown_ms,
-        );
+        if (sched.ext_arbiter == null) {
+            arb.configureAutoVram(
+                config.auto_vram and es != null,
+                config.vram_high_water_mib,
+                config.max_vram_ceiling_mib,
+                config.vram_step_mib,
+                config.vram_grow_cooldown_ms,
+            );
+        }
+        const bounds = arb.livePolicyBounds();
+        const live_auto = bounds.auto_vram and es != null;
+        const live_ceil = bounds.ceiling_mib;
         arb.setModelState(sched.model_name, null);
         arb.setLlmFootprintHook(.{
             .ctx = sched,
@@ -378,8 +383,8 @@ pub const MultiClientHub = struct {
             .io = io,
             .sched = sched,
             .config = config,
-            .auto_vram_enabled = config.auto_vram and es != null,
-            .vram_ceiling_mib = config.vram_high_water_mib,
+            .auto_vram_enabled = live_auto,
+            .vram_ceiling_mib = live_ceil,
             .metrics_store = metrics.MetricsStore.init(io),
             .telemetry = .{
                 .max_ctx = scheduler.ContinuousScheduler.max_ctx,
@@ -394,8 +399,8 @@ pub const MultiClientHub = struct {
                 .shared_prefix_pages = ps.radix_cached_pages,
                 .aggregate_decode_tps = 0.0,
                 .elastic_enabled = es != null,
-                .auto_vram = config.auto_vram and es != null,
-                .vram_ceiling_mib = config.vram_high_water_mib,
+                .auto_vram = live_auto,
+                .vram_ceiling_mib = live_ceil,
                 .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
                 .moe_host_mib = if (es != null) elastic_moe.host_mirror_bytes >> 20 else 0,
                 .kv_vram_mib = scheduler.ContinuousScheduler.main_layout.state_bytes >> 20,
@@ -457,16 +462,23 @@ pub const MultiClientHub = struct {
         return res;
     }
 
-    /// Returns a lock-protected snapshot of current server telemetry.
+    /// Returns a lock-protected snapshot of current server telemetry (with live arbiter ceiling, `#191`).
     pub fn snapshotTelemetry(self: *MultiClientHub) TelemetrySnapshot {
         self.telemetry_mu.lockUncancelable(self.io);
-        defer self.telemetry_mu.unlock(self.io);
-        return self.telemetry;
+        var snap = self.telemetry;
+        self.telemetry_mu.unlock(self.io);
+        const bounds = self.sched.activeArbiter().livePolicyBounds();
+        snap.vram_ceiling_mib = bounds.ceiling_mib;
+        snap.auto_vram = bounds.auto_vram and snap.elastic_enabled;
+        return snap;
     }
 
     fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64, agg_prefill_tps: f64) void {
         const ps = self.sched.poolStats();
         const es = self.sched.elasticStats();
+        const bounds = self.sched.activeArbiter().livePolicyBounds();
+        self.vram_ceiling_mib = bounds.ceiling_mib;
+        self.auto_vram_enabled = bounds.auto_vram and es != null;
         self.telemetry_mu.lockUncancelable(self.io);
         self.telemetry = .{
             .max_ctx = scheduler.ContinuousScheduler.max_ctx,
@@ -482,7 +494,7 @@ pub const MultiClientHub = struct {
             .aggregate_decode_tps = agg_tps,
             .aggregate_prefill_tps = agg_prefill_tps,
             .elastic_enabled = es != null,
-            .auto_vram = self.auto_vram_enabled and es != null,
+            .auto_vram = self.auto_vram_enabled,
             .vram_ceiling_mib = self.vram_ceiling_mib,
             .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
             .moe_host_mib = if (es != null) elastic_moe.host_mirror_bytes >> 20 else 0,
@@ -522,7 +534,8 @@ pub const MultiClientHub = struct {
         req_b: anytype,
     ) scheduler.Error!elastic_moe.BudgetResult {
         const es = self.sched.elasticStats() orelse return error.ElasticVramNotEnabled;
-        const hard_ceil = @max(@as(u64, 4096), self.config.max_vram_ceiling_mib);
+        const arb = self.sched.activeArbiter();
+        const hard_ceil = @max(@as(u64, 4096), arb.livePolicyBounds().hard_ceiling_mib);
         if (req_b.vram_ceiling_mib) |ceil| {
             // Clamp against the server's configured VRAM safety ceiling (#44).
             self.vram_ceiling_mib = std.math.clamp(ceil, @as(u64, 4096), hard_ceil);

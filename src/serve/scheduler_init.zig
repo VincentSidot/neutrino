@@ -242,12 +242,11 @@ pub fn init(
     errdefer if (moe_log_buf.len > 0) gpa.free(moe_log_buf);
     if (comptime spec.is_moe and ElasticPool.enabled) {
         const max_moe_mib: u64 = ElasticPool.host_mirror_bytes >> 20;
-        const init_mib: u64 = if (config.initial_moe_vram_mib > 0)
-            config.initial_moe_vram_mib
-        else blk: {
-            // Never exceed `vram_limit` (default 22 GiB) at startup even when desktop
-            // apps / Blender already hold several GiB of VRAM.
-            const mi = cuda.memInfo() catch break :blk max_moe_mib;
+        const requested_mib: u64 = if (config.initial_moe_vram_mib > 0) @min(config.initial_moe_vram_mib, max_moe_mib) else max_moe_mib;
+        // Never exceed `vram_limit` (live runtime ceiling in daemon mode, `#191`) at startup even when
+        // desktop apps / Blender hold VRAM or a preset sets an explicit `initial_moe_vram_mib`.
+        const init_mib: u64 = blk: {
+            const mi = cuda.memInfo() catch break :blk requested_mib;
             const limit_mib: u64 = config.vram_limit >> 20;
             const reserve_mib: u64 = 512;
             const used_mib: u64 = mi.used() >> 20;
@@ -255,7 +254,7 @@ pub fn init(
                 limit_mib - used_mib - reserve_mib
             else
                 0;
-            break :blk @min(max_moe_mib, avail_mib);
+            break :blk @min(requested_mib, avail_mib);
         };
         elastic_pool = try ElasticPool.init(
             gpa,
@@ -315,7 +314,10 @@ pub fn init(
             vision_enc = enc;
         }
     }
-    errdefer if (vision_enc) |*ve| ve.deinit(gpa);
+    errdefer if (vision_enc) |*ve| {
+        if (config.external_arbiter) |arb| arb.unregister(.vision);
+        ve.deinit(gpa);
+    };
     const t_vis_ms = @as(f64, @floatFromInt(t_vis0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
     const t_all_ms = @as(f64, @floatFromInt(t_all0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
     log.info("scheduler init: hdr={d:.1}ms main={d:.1}ms prefill={d:.1}ms mtp={d:.1}ms elastic={d:.1}ms graphs={d:.1}ms vision={d:.1}ms total={d:.1}ms", .{
@@ -412,6 +414,7 @@ pub fn deinit(self: anytype) void {
     self.tok.deinit();
     if (self.ext_arbiter) |arb| {
         arb.setElasticHook(null);
+        arb.unregister(.vision);
     }
     if (self.later_reader) |*lr| lr.deinit(self.gpa, self.io);
     self.gpa.free(self.model_path);

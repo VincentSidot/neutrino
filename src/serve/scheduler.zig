@@ -571,7 +571,9 @@ pub fn Scheduler(comptime Spec: type) type {
         /// so all VRAM decisions go through one sovereign controller (`#88`).
         pub fn bindArbiterElastic(self: *Self) void {
             const arb = self.activeArbiter();
-            arb.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+            if (self.ext_arbiter == null) {
+                arb.setMemInfoHook(vram_arbiter.VramArbiter.cudaContextMemInfoHook(&self.context));
+            }
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool != null) {
                     const adapter = struct {

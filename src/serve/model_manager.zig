@@ -160,9 +160,13 @@ pub const ModelManagerBackend = struct {
     /// Atomic weight-loading progress shared with concurrent waiters (`#188`).
     load_done_bytes: std.atomic.Value(u64) = .init(0),
     load_total_bytes: std.atomic.Value(u64) = .init(0),
+    /// Structured details of the most recent model-load VRAM refusal (`#191`).
+    last_vram_refusal: ?vram_arbiter.VramLoadRefusal = null,
     /// Optional host-only test hook simulating model load without CUDA (`#188`).
     testLoadFn: ?*const fn (ctx: *anyopaque, preset: *const daemon_config.ModelPreset, on_bytes: progress.ByteProgressHook) ModelOpError!LlmBackend = null,
     test_load_ctx: ?*anyopaque = null,
+    /// Optional host-only test override for minimum preset VRAM check (`0` = use built-in estimator, `#191`).
+    test_preset_min_vram_mib: u64 = 0,
 
     const vtable: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -194,6 +198,7 @@ pub const ModelManagerBackend = struct {
         .ensureModelLoadedWithProgress = ensureModelLoadedWithProgressImpl,
         .checkModelTarget = checkModelTargetImpl,
         .releaseModel = releaseModelImpl,
+        .lastVramLoadRefusal = lastVramLoadRefusalImpl,
         .hasHook = hasHookImpl,
     };
 
@@ -219,9 +224,6 @@ pub const ModelManagerBackend = struct {
 
         var arb = vram_arbiter.VramArbiter.init(io, loaded.daemon.vram_ceiling);
         arb.configureAutoVram(loaded.daemon.auto_vram, loaded.daemon.vram_ceiling, loaded.daemon.vram_max, 512, 2_000);
-        if (ctx != null) {
-            arb.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
-        }
 
         self.* = .{
             .gpa = gpa,
@@ -237,6 +239,10 @@ pub const ModelManagerBackend = struct {
             .metrics_store = metrics.MetricsStore.init(io),
             .kv_key_ring = l3_cache.KeyRing.init(io, loaded.daemon.kv_require_key),
         };
+        if (self.ctx != null) {
+            self.arbiter.setMemInfoHook(self.daemonMemInfoHook());
+            self.arbiter.refreshCardMem();
+        }
         return self;
     }
 
@@ -389,6 +395,20 @@ pub const ModelManagerBackend = struct {
         const old_id = self.active_id;
         self.state_mu.unlock(self.io);
 
+        // Pre-flight VRAM check BEFORE unloading any active model so a refusal changes nothing (`#191`).
+        const live_bounds = self.arbiter.livePolicyBounds();
+        const min_need_mib = self.estimatePresetMinVramMib(preset, live_bounds.moe_min_mib);
+        const pre_status = self.arbiter.statusSnapshot();
+        var pinned_aux_mib: u64 = 0;
+        for (pre_status.resources) |r| {
+            if (!r.id.isLlm() and r.mode == .pinned) pinned_aux_mib += r.vram_bytes >> 20;
+        }
+        const non_llm_mib = pre_status.other_vram_mib + pinned_aux_mib;
+        if (min_need_mib > 0 and non_llm_mib + min_need_mib > live_bounds.ceiling_mib) {
+            self.recordVramRefusal(preset.id, min_need_mib, non_llm_mib, live_bounds.ceiling_mib);
+            return error.VramLimitExceeded;
+        }
+
         if (need_unload) {
             if (prog) |p| p.room(old_id);
             self.arbiter.setSwapInProgress(true);
@@ -433,7 +453,12 @@ pub const ModelManagerBackend = struct {
             self.arbiter.setElasticHook(null);
             self.arbiter.setKvElasticHook(null);
             self.arbiter.setLlmFootprintHook(null);
+            self.arbiter.unregister(.vision);
             self.arbiter.setModelState(null, null);
+            if (self.ctx != null) {
+                self.arbiter.setMemInfoHook(self.daemonMemInfoHook());
+                self.arbiter.refreshCardMem();
+            }
         }
 
         // Check host RAM headroom before loading a multi-gigabyte model.
@@ -459,25 +484,37 @@ pub const ModelManagerBackend = struct {
             return error.LoadFailed;
         };
 
-        log.info("daemon loading model '{s}' ({s})...", .{ preset.id, preset.arch.name() });
+        log.info("daemon loading model '{s}' ({s}) under ceiling={d} MiB...", .{ preset.id, preset.arch.name(), live_bounds.ceiling_mib });
         const t0 = self.nowMs();
         const new_active: ActiveLlm = switch (preset.arch) {
-            .nemochonk => |nc| self.initNemoChonk(preset, nc, ctx, relay.asCudaHook()) catch |err| {
+            .nemochonk => |nc| self.initNemoChonk(preset, nc, ctx, live_bounds, relay.asCudaHook()) catch |err| {
                 log.err("failed to load NemoChonk preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initNemoChonk", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
+                if (err == error.VramLimitExceeded) {
+                    self.recordVramRefusal(preset.id, min_need_mib, non_llm_mib, live_bounds.ceiling_mib);
+                    return error.VramLimitExceeded;
+                }
                 return error.LoadFailed;
             },
-            .qwen4 => |q4| self.initQwen4(preset, q4, ctx, relay.asArenaHook()) catch |err| {
+            .qwen4 => |q4| self.initQwen4(preset, q4, ctx, live_bounds, relay.asArenaHook()) catch |err| {
                 log.err("failed to load Qwen4 preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initQwen4", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
+                if (err == error.VramLimitExceeded) {
+                    self.recordVramRefusal(preset.id, min_need_mib, non_llm_mib, live_bounds.ceiling_mib);
+                    return error.VramLimitExceeded;
+                }
                 return error.LoadFailed;
             },
-            .glimmer => |gl| self.initGlimmer(preset, gl, ctx, relay.asCudaHook()) catch |err| {
+            .glimmer => |gl| self.initGlimmer(preset, gl, ctx, live_bounds, relay.asCudaHook()) catch |err| {
                 log.err("failed to load Muse-Glimmer preset '{s}': {t}", .{ preset.id, err });
                 if (self.observeCudaError("initGlimmer", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
+                if (err == error.VramLimitExceeded) {
+                    self.recordVramRefusal(preset.id, min_need_mib, non_llm_mib, live_bounds.ceiling_mib);
+                    return error.VramLimitExceeded;
+                }
                 return error.LoadFailed;
             },
         };
@@ -550,15 +587,17 @@ pub const ModelManagerBackend = struct {
             }
         }
 
-        // Detach LLM-specific hooks so unloaded models never report stale VRAM (`#174`).
+        // Detach LLM-specific hooks and clear `.vision` so unloaded models never report stale VRAM (`#174`, `#190`).
         self.arbiter.setElasticHook(null);
         self.arbiter.setKvElasticHook(null);
         self.arbiter.setLlmFootprintHook(null);
+        self.arbiter.unregister(.vision);
         self.arbiter.setModelState(null, null);
         if (self.ctx != null) {
-            self.arbiter.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+            self.arbiter.setMemInfoHook(self.daemonMemInfoHook());
         }
         self.maybeDestroyLazyContext();
+        if (self.ctx != null) self.arbiter.refreshCardMem();
 
         const elapsed_ms = @max(@as(i64, 0), self.nowMs() - t0);
         const vram = self.sampleVramMib();
@@ -579,13 +618,63 @@ pub const ModelManagerBackend = struct {
         }
     }
 
+    fn daemonMemInfoQuery(raw: *anyopaque) ?vram_arbiter.CardMemSample {
+        const self = cast(raw);
+        const c = self.ctx orelse return null;
+        c.setCurrent() catch return null;
+        const mem = cuda.memInfo() catch return null;
+        return .{ .used_mib = mem.used() >> 20, .total_mib = mem.total >> 20 };
+    }
+
+    fn daemonMemInfoHook(self: *ModelManagerBackend) vram_arbiter.MemInfoHook {
+        return .{ .ctx = self, .queryFn = daemonMemInfoQuery };
+    }
+
+    fn recordVramRefusal(self: *ModelManagerBackend, model_id: []const u8, need_mib: u64, other_mib: u64, ceiling_mib: u64) void {
+        self.state_mu.lockUncancelable(self.io);
+        self.last_vram_refusal = vram_arbiter.VramLoadRefusal.init(model_id, need_mib, other_mib, ceiling_mib);
+        self.state_mu.unlock(self.io);
+    }
+
+    /// Estimates minimum VRAM (MiB) required to load `preset` under elastic/dense constraints (`#191`).
+    fn estimatePresetMinVramMib(self: *const ModelManagerBackend, preset: *const daemon_config.ModelPreset, moe_min_mib: u64) u64 {
+        if (self.test_preset_min_vram_mib > 0) return self.test_preset_min_vram_mib;
+        if (self.testLoadFn != null) return 0;
+        return switch (preset.arch) {
+            .qwen4 => |q4| blk: {
+                if (comptime !scheduler.is_multi_client) break :blk 0;
+                const lay = scheduler.ContinuousScheduler.main_layout;
+                var need_mib: u64 = (lay.weights_bytes + lay.registers_bytes + lay.page_table_bytes + lay.state_bytes) >> 20;
+                if (q4.dflash_path != null) {
+                    need_mib += 2_048;
+                } else if (q4.mtp) {
+                    need_mib += 512;
+                }
+                break :blk need_mib + moe_min_mib + 256;
+            },
+            .glimmer => |gl| blk: {
+                var need_mib: u64 = if (gl.host_token_embd) 14_226 else 14_947;
+                need_mib += if (std.mem.eql(u8, gl.kv_mode, "f16")) @as(u64, 512) else 260;
+                need_mib += 350; // scratch
+                if (gl.dflash_path != null) need_mib += 2_065;
+                break :blk need_mib;
+            },
+            .nemochonk => |nc| blk: {
+                const pin_mib: u64 = if (nc.g8i8_dir != null) 640 else 480;
+                const base_mib: u64 = 5_100 + 400 + 450 + (if (nc.dflash_path != null) @as(u64, 2_048) else if (nc.mtp > 0) @as(u64, 500) else 0);
+                break :blk base_mib + @max(pin_mib, moe_min_mib);
+            },
+        };
+    }
+
     fn ensureCudaContext(self: *ModelManagerBackend) cuda.Error!cuda.Context {
         if (self.ctx) |c| return c;
         try cuda.init();
         const dev = try cuda.Device.get(0);
         const c = try cuda.Context.create(dev, .{});
         self.ctx = c;
-        self.arbiter.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+        self.arbiter.setMemInfoHook(self.daemonMemInfoHook());
+        self.arbiter.refreshCardMem();
         return c;
     }
 
@@ -603,6 +692,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         nc: daemon_config.NemoChonkSpec,
         ctx: cuda.Context,
+        live_bounds: vram_arbiter.PolicyBounds,
         load_prog: ?cuda.transfer.ByteProgressHook,
     ) nemochonk_backend.Error!ActiveLlm {
         const d = self.loaded.daemon;
@@ -626,13 +716,13 @@ pub const ModelManagerBackend = struct {
             .max_ctx = nc.ctx,
             .mtp_depth = nc.mtp,
             .prefill_chunk = nc.prefill_chunk,
-            .vram_ceiling_mib = d.vram_ceiling,
-            .vram_max_mib = d.vram_max,
+            .vram_ceiling_mib = live_bounds.ceiling_mib,
+            .vram_max_mib = live_bounds.hard_ceiling_mib,
             .hot_expert_budget_mib = nc.vram_budget,
             .cold_policy = cold_policy,
             .kv_mode = kv_mode,
             .cpu_threads = nc.cpu_threads,
-            .auto_vram = d.auto_vram,
+            .auto_vram = live_bounds.auto_vram,
             .kv_disk_dir = d.kv_disk_dir,
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
             .kv_key_ring = &self.kv_key_ring,
@@ -654,6 +744,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         gl: daemon_config.GlimmerSpec,
         ctx: cuda.Context,
+        live_bounds: vram_arbiter.PolicyBounds,
         load_prog: ?cuda.transfer.ByteProgressHook,
     ) glimmer_backend.Error!ActiveLlm {
         const d = self.loaded.daemon;
@@ -673,9 +764,9 @@ pub const ModelManagerBackend = struct {
             .kv_mode = kv_mode,
             .host_token_embd = gl.host_token_embd,
             .max_batch_rows = if (gl.prefill_chunk > 0) gl.prefill_chunk else glimmer.config.default_prefill_chunk,
-            .vram_ceiling_mib = d.vram_ceiling,
-            .vram_max_mib = d.vram_max,
-            .auto_vram = d.auto_vram,
+            .vram_ceiling_mib = live_bounds.ceiling_mib,
+            .vram_max_mib = live_bounds.hard_ceiling_mib,
+            .auto_vram = live_bounds.auto_vram,
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
             .lora_path = gl.lora_path,
@@ -695,6 +786,7 @@ pub const ModelManagerBackend = struct {
         preset: *const daemon_config.ModelPreset,
         q4: daemon_config.Qwen4Spec,
         ctx: cuda.Context,
+        live_bounds: vram_arbiter.PolicyBounds,
         load_prog: ?@import("weights").arena.ByteProgressHook,
     ) (scheduler.Error || std.Thread.SpawnError || error{UnsupportedBuild})!ActiveLlm {
         if (comptime !scheduler.is_multi_client) {
@@ -719,7 +811,7 @@ pub const ModelManagerBackend = struct {
                 .elastic_policy = d.vram_policy,
                 .hybrid_cpu_moe = q4.hybrid_cpu_moe,
                 .hybrid_cpu_threads = q4.hybrid_cpu_threads,
-                .vram_limit = d.vram_max * (1 << 20),
+                .vram_limit = live_bounds.ceiling_mib * (1 << 20),
                 .mmproj_path = mmproj_opt,
                 .vision_kernel_image = if (mmproj_opt != null) self.kernels.vision else null,
                 .kv_disk_dir = d.kv_disk_dir,
@@ -735,6 +827,9 @@ pub const ModelManagerBackend = struct {
             errdefer slot.sched.deinit();
 
             var hub_cfg = self.http_config;
+            hub_cfg.vram_high_water_mib = live_bounds.ceiling_mib;
+            hub_cfg.max_vram_ceiling_mib = live_bounds.hard_ceiling_mib;
+            hub_cfg.auto_vram = live_bounds.auto_vram;
             hub_cfg.default_reasoning_effort = preset.reasoning_effort;
             hub_cfg.sampling_presets = preset.sampling_presets;
             slot.hub = hub_mod.MultiClientHub.init(self.gpa, self.io, &slot.sched, hub_cfg);
@@ -839,6 +934,7 @@ pub const ModelManagerBackend = struct {
             if (self.active.asBackend()) |active| return active.telemetry();
         }
         const vram = self.sampleVramMib();
+        const bounds = self.arbiter.livePolicyBounds();
         return .{
             .max_ctx = 0,
             .prefill_rows = 0,
@@ -847,10 +943,17 @@ pub const ModelManagerBackend = struct {
             .active_slots = 0,
             .max_slots = 0,
             .queued_requests = 0,
-            .auto_vram = self.loaded.daemon.auto_vram,
-            .vram_ceiling_mib = self.loaded.daemon.vram_ceiling,
+            .auto_vram = bounds.auto_vram,
+            .vram_ceiling_mib = bounds.ceiling_mib,
             .aux = self.arbiter.snapshot(),
         };
+    }
+
+    fn lastVramLoadRefusalImpl(ptr: *anyopaque) ?vram_arbiter.VramLoadRefusal {
+        const self = cast(ptr);
+        self.state_mu.lockUncancelable(self.io);
+        defer self.state_mu.unlock(self.io);
+        return self.last_vram_refusal;
     }
 
     fn vramBreakdownImpl(ptr: *anyopaque) ?metrics.VramBreakdown {
@@ -1263,147 +1366,4 @@ pub fn adviseDontNeedPreset(gpa: Allocator, io: std.Io, preset: *const daemon_co
             if (gl.mmproj) |mp| adviseFileDontNeed(io, mp);
         },
     }
-}
-
-// =============================================================================
-// Host-only unit tests (0 CUDA calls)
-// =============================================================================
-
-fn makeTestDaemon(gpa: Allocator, autoload: bool, default_model: ?[]const u8) !daemon_config.LoadedDaemonConfig {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-    const models = try a.alloc(daemon_config.ModelPreset, 2);
-    models[0] = .{
-        .id = "nemochonk-nano-95b-a7b",
-        .description = "Mistral Large 5 Nano 95B-A7B",
-        .arch = .{ .nemochonk = .{ .dir = "/tmp/nonexistent-nc", .ctx = 262_144 } },
-    };
-    models[1] = .{
-        .id = "qwen4-35b-a3b",
-        .description = "Qwen4 35B-A3B",
-        .arch = .{ .qwen4 = .{ .model = "/tmp/nonexistent-qwen4.gguf" } },
-    };
-    return .{
-        .daemon = .{
-            .autoload_on_request = autoload,
-            .default_model = default_model,
-            .idle_unload_s = 900,
-        },
-        .models = models,
-        .daemon_path = "/tmp/daemon.zon",
-        .models_dir = "/tmp/models.d",
-        .arena = arena,
-    };
-}
-
-test "ModelManagerBackend starts unloaded and renders router-compatible /v1/models without autoload" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var ld = try makeTestDaemon(gpa, true, null);
-    defer ld.deinit();
-
-    const mgr = try ModelManagerBackend.init(gpa, io, &ld, .{}, .{ .enable_cuda = false });
-    defer mgr.deinit();
-
-    const backend = mgr.asLlmBackend();
-    try std.testing.expect(backend.hasModelManager());
-    try std.testing.expectEqualStrings("none", backend.modelName());
-    try std.testing.expectEqual(@as(u32, 0), backend.maxContext());
-
-    // GET /v1/models must NEVER trigger autoload and must mark all presets unloaded.
-    const json = (try backend.listModelsJson(gpa)).?;
-    defer gpa.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"id\":\"nemochonk-nano-95b-a7b\"") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"id\":\"qwen4-35b-a3b\"") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"source\":\"preset\"") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"status\":{\"value\":\"unloaded\"}") != null);
-    try std.testing.expect(mgr.activeModelId() == null);
-
-    // Telemetry and /v1/vram/status work cleanly when unloaded without triggering autoload.
-    const snap = backend.telemetry();
-    try std.testing.expectEqual(@as(u32, 0), snap.max_ctx);
-    try std.testing.expect(backend.vramStatus() != null);
-}
-
-test "ModelManagerBackend enforces autoload_on_request, unknown model, and idle_unload_s math" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    // With autoload=false, inference fails with NoModelLoaded (503) instead of loading.
-    var ld_no_auto = try makeTestDaemon(gpa, false, "nemochonk-nano-95b-a7b");
-    defer ld_no_auto.deinit();
-    const mgr1 = try ModelManagerBackend.init(gpa, io, &ld_no_auto, .{}, .{ .enable_cuda = false });
-    defer mgr1.deinit();
-    try std.testing.expectError(error.NoModelLoaded, mgr1.asLlmBackend().ensureModelLoaded("nemochonk-nano-95b-a7b"));
-    try std.testing.expectError(error.UnknownModel, mgr1.asLlmBackend().ensureModelLoaded("does-not-exist"));
-    // Unloading when already unloaded is idempotent.
-    try mgr1.asLlmBackend().unloadModel(null, false);
-    try std.testing.expectError(error.UnknownModel, mgr1.asLlmBackend().unloadModel("bogus", false));
-
-    // With autoload=true but default_model=null, omitting model returns NoModelLoaded.
-    var ld_auto_no_def = try makeTestDaemon(gpa, true, null);
-    defer ld_auto_no_def.deinit();
-    const mgr2 = try ModelManagerBackend.init(gpa, io, &ld_auto_no_def, .{}, .{ .enable_cuda = false });
-    defer mgr2.deinit();
-    try std.testing.expectError(error.NoModelLoaded, mgr2.asLlmBackend().ensureModelLoaded(null));
-
-    // idle_unload_s watchdog math.
-    try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(false, 0, 1_000, 2_000_000, 900));
-    try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(true, 1, 1_000, 2_000_000, 900));
-    try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 900_999, 900));
-    try std.testing.expect(ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 901_000, 900));
-    try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 2_000_000, 0));
-}
-
-test "ModelManagerBackend latches sticky CUDA poison and blocks wedged loads (#168)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var ld = try makeTestDaemon(gpa, true, "nemochonk-nano-95b-a7b");
-    defer ld.deinit();
-
-    const mgr = try ModelManagerBackend.init(gpa, io, &ld, .{}, .{
-        .enable_cuda = false,
-        .exit_on_cuda_poison = false,
-    });
-    defer mgr.deinit();
-
-    try std.testing.expect(!mgr.isCudaPoisoned());
-    // Transient non-poison errors do not trip the sticky latch.
-    try std.testing.expect(!mgr.observeCudaError("test", error.OutOfMemory));
-    try std.testing.expect(!mgr.isCudaPoisoned());
-
-    // Sticky IllegalAddress latches poisoned state and surfaces CudaContextPoisoned.
-    try std.testing.expect(mgr.observeCudaError("test", error.IllegalAddress));
-    try std.testing.expect(mgr.isCudaPoisoned());
-    try std.testing.expectError(error.CudaContextPoisoned, mgr.loadModel("nemochonk-nano-95b-a7b"));
-    try std.testing.expectError(error.CudaContextPoisoned, mgr.asLlmBackend().ensureModelLoaded("nemochonk-nano-95b-a7b"));
-}
-
-test "ModelManagerBackend KeyRing survives unloaded state and advertises kv_encryption/no_disk_cache (#160)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var ld = try makeTestDaemon(gpa, true, null);
-    defer ld.deinit();
-
-    const mgr = try ModelManagerBackend.init(gpa, io, &ld, .{}, .{ .enable_cuda = false, .exit_on_cuda_poison = false });
-    defer mgr.deinit();
-
-    const backend = mgr.asLlmBackend();
-    const caps = backend.capabilities();
-    try std.testing.expect(caps.cache_control);
-    try std.testing.expect(caps.no_disk_cache);
-    try std.testing.expect(caps.kv_encryption);
-
-    const key: [l3_cache.crypto.key_bytes]u8 = @splat(0x77);
-    const set_res = try mgr.kvKeyRing().setKey("vault:1122334455667788", &key);
-    try std.testing.expectEqual(@as(u32, 1), set_res.keys_loaded);
-
-    const stats_res = backend.runControl(.get_cache_stats).?;
-    try std.testing.expectEqual(@as(u32, 1), stats_res.cache_stats.disk.keys_loaded);
-
-    const cap_json = try control_http.formatCapabilitiesJson(gpa, "none", 0, false, backend.telemetry(), .{ .kv_key_ring = mgr.kvKeyRing() });
-    defer gpa.free(cap_json);
-    try std.testing.expect(std.mem.find(u8, cap_json, "\"no_disk_cache\":true") != null);
-    try std.testing.expect(std.mem.find(u8, cap_json, "\"kv_encryption\":true") != null);
 }

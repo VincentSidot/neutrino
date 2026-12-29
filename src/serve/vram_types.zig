@@ -244,8 +244,8 @@ pub const StatusSnapshot = struct {
     other_vram_mib: u64 = 0,
     ram_used_mib: u64 = 0,
     ram_total_mib: u64 = 0,
-    vram_ceiling_mib: u64 = 22_000,
-    hard_ceiling_mib: u64 = 22 * 1024,
+    vram_ceiling_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    hard_ceiling_mib: u64 = cuda.transfer.fallback_vram_max_mib,
     auto_vram_enabled: bool = false,
     active_model_buf: [128]u8 = @splat(0),
     active_model_len: u8 = 0,
@@ -287,3 +287,151 @@ pub const AutoVramTickResult = struct {
     grew_moe: bool = false,
     new_moe_mib: u64 = 0,
 };
+
+/// Live policy bounds snapshot read atomically from `VramArbiter` (`#191`).
+pub const PolicyBounds = struct {
+    ceiling_mib: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    hard_ceiling_mib: u64 = cuda.transfer.fallback_vram_max_mib,
+    auto_vram: bool = false,
+    moe_min_mib: u64 = 0,
+    kv_hot_min_mib: u64 = 0,
+    max_pinned_mib: u64 = 0,
+};
+
+/// Structured diagnostics recorded when a model load is refused under a lowered VRAM limit (`#191`).
+pub const VramLoadRefusal = struct {
+    model_id_buf: [128]u8 = @splat(0),
+    model_id_len: u8 = 0,
+    model_need_mib: u64 = 0,
+    other_vram_mib: u64 = 0,
+    total_need_mib: u64 = 0,
+    ceiling_mib: u64 = 0,
+
+    /// Builds a `VramLoadRefusal` copying `model_id` into the fixed buffer.
+    pub fn init(model_id: []const u8, model_need_mib: u64, other_vram_mib: u64, ceiling_mib: u64) VramLoadRefusal {
+        var out: VramLoadRefusal = .{
+            .model_need_mib = model_need_mib,
+            .other_vram_mib = other_vram_mib,
+            .total_need_mib = model_need_mib + other_vram_mib,
+            .ceiling_mib = ceiling_mib,
+        };
+        const n = @min(model_id.len, out.model_id_buf.len);
+        @memcpy(out.model_id_buf[0..n], model_id[0..n]);
+        out.model_id_len = @intCast(n);
+        return out;
+    }
+
+    /// Formats an actionable refusal sentence naming both the VRAM limit and what the model needs (`#191`).
+    pub fn formatMessage(self: *const VramLoadRefusal, buf: *[320]u8) []const u8 {
+        const id = self.model_id_buf[0..self.model_id_len];
+        if (self.other_vram_mib > 0) {
+            return std.mem.print(
+                buf,
+                "model '{s}' cannot fit under the current VRAM limit of {d} MiB (needs {d} MiB; {d} MiB total with {d} MiB already in use)",
+                .{ id, self.ceiling_mib, self.model_need_mib, self.total_need_mib, self.other_vram_mib },
+            ) catch "model cannot fit under the current VRAM limit";
+        }
+        return std.mem.print(
+            buf,
+            "model '{s}' cannot fit under the current VRAM limit of {d} MiB (needs {d} MiB)",
+            .{ id, self.ceiling_mib, self.model_need_mib },
+        ) catch "model cannot fit under the current VRAM limit";
+    }
+};
+
+/// Internal per-resource slot state owned by `VramArbiter` (`#88`, `#190`, `#191`).
+pub const ResourceSlot = struct {
+    registered: bool = false,
+    state: Residency = .cold,
+    mode: ResourceMode = .auto,
+    /// True when the user explicitly overrode `mode` via `/v1/vram/policy` (`#191`).
+    mode_override: bool = false,
+    pinned_bytes: u64 = 0,
+    typical_vram_bytes: u64 = 0,
+    vram_bytes: u64 = 0,
+    idle_ttl_ms: u64 = 0,
+    reload_cost_ms: f32 = 40.0,
+    streaming_fallback_bytes: u64 = 0,
+    last_used_ms: i64 = 0,
+    active_leases: u32 = 0,
+    total_reloads: u64 = 0,
+    total_evictions: u64 = 0,
+    ewma_freq: f32 = 0.25,
+    evict_ctx: ?*anyopaque = null,
+    evictFn: ?EvictFn = null,
+    evictPinnedFn: ?EvictPinnedFn = null,
+    preloadFn: ?PreloadFn = null,
+    preloadAsyncFn: ?PreloadAsyncFn = null,
+    in_flight_preload: bool = false,
+    preload_gen: u64 = 0,
+
+    /// GDSF value density for GPU VRAM eviction scoring.
+    pub fn gdsfScore(self: ResourceSlot) f32 {
+        const vram_mib: f32 = @max(1.0, @as(f32, @floatFromInt(self.vram_bytes >> 20)));
+        return (self.ewma_freq * @max(1.0, self.reload_cost_ms)) / vram_mib;
+    }
+
+    /// GDSF value density for pinned host RAM eviction scoring.
+    pub fn pinnedGdsfScore(self: ResourceSlot) f32 {
+        const pin_mib: f32 = @max(1.0, @as(f32, @floatFromInt(self.pinned_bytes >> 20)));
+        return (self.ewma_freq * @max(1.0, self.reload_cost_ms)) / pin_mib;
+    }
+};
+
+/// Result of applying a named workload preset (`"auto"`, `"voice"`, `"code"`, `"image"`) to resource slots.
+pub const PresetApplyKind = enum { unknown, auto, voice, code, image };
+
+/// Updates resource slot modes and `mode_override` flags for a named workload preset (`#88`, `#191`).
+pub fn applySlotPreset(slots: *[ResourceId.count]ResourceSlot, preset: []const u8) PresetApplyKind {
+    if (std.mem.eql(u8, preset, "auto")) {
+        for (slots) |*s| {
+            s.mode = .auto;
+            s.mode_override = false;
+        }
+        return .auto;
+    }
+    if (std.mem.eql(u8, preset, "voice")) {
+        for (slots) |*s| {
+            s.mode = .auto;
+            s.mode_override = true;
+        }
+        slots[@backingInt(ResourceId.audio_stt)].mode = .pinned;
+        slots[@backingInt(ResourceId.audio_tts)].mode = .pinned;
+        slots[@backingInt(ResourceId.audio_jev)].mode = .pinned;
+        slots[@backingInt(ResourceId.image_te)].mode = .ephemeral;
+        slots[@backingInt(ResourceId.image_dit)].mode = .ephemeral;
+        slots[@backingInt(ResourceId.image_vae)].mode = .ephemeral;
+        return .voice;
+    }
+    if (std.mem.eql(u8, preset, "code")) {
+        for (slots) |*s| {
+            s.mode = .ephemeral;
+            s.mode_override = true;
+        }
+        slots[@backingInt(ResourceId.llm_moe)].mode = .pinned;
+        slots[@backingInt(ResourceId.llm_kv_hot)].mode = .pinned;
+        return .code;
+    }
+    if (std.mem.eql(u8, preset, "image")) {
+        for (slots) |*s| {
+            s.mode = .auto;
+            s.mode_override = true;
+        }
+        slots[@backingInt(ResourceId.image_te)].mode = .ephemeral;
+        slots[@backingInt(ResourceId.image_dit)].mode = .ephemeral;
+        slots[@backingInt(ResourceId.image_vae)].mode = .ephemeral;
+        return .image;
+    }
+    return .unknown;
+}
+
+/// Copies an optional label into a fixed 128-byte buffer and records its byte length.
+pub fn copyFixedLabel(dst: *[128]u8, dst_len: *u8, src: ?[]const u8) void {
+    const s = src orelse {
+        dst_len.* = 0;
+        return;
+    };
+    const n = @min(s.len, dst.len);
+    @memcpy(dst[0..n], s[0..n]);
+    dst_len.* = @intCast(n);
+}

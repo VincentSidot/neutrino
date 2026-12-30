@@ -129,6 +129,9 @@ pub const CeilingError = error{VramLimitExceeded} || driver.Error;
 /// Errors returned by file-to-GPU weight upload helpers.
 pub const UploadError = error{ OpenFailed, ReadFailed } || driver.Error;
 
+/// Errors returned by cancellable file-to-GPU weight upload helpers (`#209`).
+pub const UploadCancelError = error{Cancelled} || UploadError;
+
 /// Returns currently used card VRAM in bytes (`total - free` from `cuMemGetInfo`).
 pub fn usedVramBytes() driver.Error!u64 {
     const mi = try device.memInfo();
@@ -146,6 +149,75 @@ pub fn checkVramCeiling(ceiling_bytes: u64, need_bytes: u64) CeilingError!void {
     else
         @min(ceiling_bytes, mi.total);
     if (used + need_bytes > eff_ceiling) return error.VramLimitExceeded;
+}
+
+/// Injectable VRAM probe for `ensureVramRoomWithProbe`, enabling deterministic mock-card unit tests (`#208`).
+pub const CardVramProbe = struct {
+    ctx: ?*anyopaque = null,
+    usedBytesFn: *const fn (ctx: ?*anyopaque) driver.Error!u64,
+    checkCeilingFn: *const fn (ctx: ?*anyopaque, ceiling_bytes: u64, need_bytes: u64) CeilingError!void,
+
+    /// Queries currently used card VRAM in bytes.
+    pub fn usedBytes(self: CardVramProbe) driver.Error!u64 {
+        return self.usedBytesFn(self.ctx);
+    }
+
+    /// Checks whether `need_bytes` fits under `ceiling_bytes`.
+    pub fn checkCeiling(self: CardVramProbe, ceiling_bytes: u64, need_bytes: u64) CeilingError!void {
+        return self.checkCeilingFn(self.ctx, ceiling_bytes, need_bytes);
+    }
+};
+
+fn liveUsedBytes(_: ?*anyopaque) driver.Error!u64 {
+    return usedVramBytes();
+}
+
+fn liveCheckCeiling(_: ?*anyopaque, ceiling_bytes: u64, need_bytes: u64) CeilingError!void {
+    return checkVramCeiling(ceiling_bytes, need_bytes);
+}
+
+/// Production `CardVramProbe` backed by `cuMemGetInfo`.
+pub const live_vram_probe: CardVramProbe = .{
+    .ctx = null,
+    .usedBytesFn = liveUsedBytes,
+    .checkCeilingFn = liveCheckCeiling,
+};
+
+/// Ensures `used_vram + need_bytes <= ceiling_bytes`, asking `borrow` for the
+/// **total** requirement (`need_bytes + safety_margin`, never a pre-subtracted
+/// deficit, because `VramArbiter` already subtracts free headroom `#208`) when
+/// current headroom is below `safety_margin`. Returns `true` when a lease was
+/// acquired and must be released by the caller; releases automatically on error.
+pub fn ensureVramRoomWithProbe(
+    ceiling_bytes: u64,
+    need_bytes: u64,
+    safety_margin: u64,
+    borrow: ?ResourceHook,
+    probe: CardVramProbe,
+) CeilingError!bool {
+    const used0 = try probe.usedBytes();
+    if (used0 +| need_bytes +| safety_margin <= ceiling_bytes) return false;
+    var borrowed = false;
+    if (borrow) |hook| {
+        if (hook.acquire(need_bytes +| safety_margin)) borrowed = true;
+    }
+    probe.checkCeiling(ceiling_bytes, need_bytes) catch |err| {
+        if (borrowed) {
+            if (borrow) |hook| hook.release(false);
+        }
+        return err;
+    };
+    return borrowed;
+}
+
+/// Production wrapper around `ensureVramRoomWithProbe` using live `cuMemGetInfo` (`#208`).
+pub fn ensureVramRoom(
+    ceiling_bytes: u64,
+    need_bytes: u64,
+    safety_margin: u64,
+    borrow: ?ResourceHook,
+) CeilingError!bool {
+    return ensureVramRoomWithProbe(ceiling_bytes, need_bytes, safety_margin, borrow, live_vram_probe);
 }
 
 /// One contiguous byte span to copy from a weight file into a device allocation.
@@ -180,7 +252,7 @@ pub fn uploadFileSpans(
     return uploadFileSpansWithProgress(io, path, spans, dev_base, stage_cap_bytes, null);
 }
 
-/// Like `uploadFileSpans`, invoking `on_bytes` as chunks upload (`#188`).
+/// Like `uploadFileSpans`, invoking `on_bytes` as GPU-completed chunks finish (`#188`, `#209`).
 pub fn uploadFileSpansWithProgress(
     io: std.Io,
     path: []const u8,
@@ -189,6 +261,23 @@ pub fn uploadFileSpansWithProgress(
     stage_cap_bytes: usize,
     on_bytes: ?ByteProgressHook,
 ) UploadError!void {
+    return uploadFileSpansWithProgressCancel(io, path, spans, dev_base, stage_cap_bytes, on_bytes, null) catch |err| switch (err) {
+        error.Cancelled => unreachable,
+        else => |e| return e,
+    };
+}
+
+/// Like `uploadFileSpansWithProgress`, checking `cancel_flag` between chunks and reporting
+/// exact GPU-completed bytes via the existing double-buffered `evs[slot]` fences (`#209`).
+pub fn uploadFileSpansWithProgressCancel(
+    io: std.Io,
+    path: []const u8,
+    spans: []const FileSpan,
+    dev_base: driver.DevicePtr,
+    stage_cap_bytes: usize,
+    on_bytes: ?ByteProgressHook,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) UploadCancelError!void {
     if (spans.len == 0) return;
 
     var total_bytes: u64 = 0;
@@ -216,6 +305,7 @@ pub fn uploadFileSpansWithProgress(
             var rem: u64 = sp.n_bytes;
             var off: u64 = 0;
             while (rem > 0) {
+                if (cancel_flag) |cf| if (cf.load(.acquire)) return error.Cancelled;
                 const chunk: usize = @intCast(@min(rem, @as(u64, stage_len)));
                 const n = file.readPositionalAll(io, stage[0..chunk], sp.file_off + off) catch return error.ReadFailed;
                 if (n != chunk) return error.ReadFailed;
@@ -252,14 +342,24 @@ pub fn uploadFileSpansWithProgress(
     };
     var pending: [256]PendingCopy = undefined;
     var in_flight: [2]bool = .{ false, false };
+    var slot_bytes: [2]u64 = .{ 0, 0 };
     var slot: usize = 0;
     var sp_idx: usize = 0;
     var sp_off: u64 = 0;
 
     while (sp_idx < spans.len) {
+        if (cancel_flag) |cf| {
+            if (cf.load(.acquire)) {
+                copy_stream.synchronize() catch |err| std.log.warn("cuda.transfer cancel sync failed: {t}", .{err});
+                return error.Cancelled;
+            }
+        }
         if (in_flight[slot]) {
             try evs[slot].synchronize();
             in_flight[slot] = false;
+            done_bytes += slot_bytes[slot];
+            slot_bytes[slot] = 0;
+            if (on_bytes) |cb| cb.report(done_bytes, total_bytes);
         }
 
         var used: usize = 0;
@@ -315,18 +415,23 @@ pub fn uploadFileSpansWithProgress(
         }
 
         if (n_pending > 0) {
+            var batch_bytes: u64 = 0;
             for (pending[0..n_pending]) |p| {
                 try memory.copyHtoDAsync(dev_base + p.dev_off, bufs[slot][p.buf_off .. p.buf_off + p.len], copy_stream);
-                done_bytes += p.len;
+                batch_bytes += p.len;
             }
-            if (on_bytes) |cb| cb.report(done_bytes, total_bytes);
             try evs[slot].record(copy_stream);
+            slot_bytes[slot] = batch_bytes;
             in_flight[slot] = true;
             slot ^= 1;
         }
     }
 
     try copy_stream.synchronize();
+    if (done_bytes < total_bytes) {
+        done_bytes = total_bytes;
+        if (on_bytes) |cb| cb.report(total_bytes, total_bytes);
+    }
 }
 
 test "ResourceHook forwards acquire and release calls" {

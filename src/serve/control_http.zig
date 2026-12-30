@@ -953,7 +953,13 @@ pub fn handleSessions(
                 ) catch "{}\n";
                 try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
             },
-            .err => |err| try respondSessionError(req, err),
+            .err => |err| {
+                if (err == error.VramLimitExceeded) {
+                    try transport.respondControlVramTooSmall(req, backend.lastVramShortage());
+                } else {
+                    try respondSessionError(req, err);
+                }
+            },
             else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
@@ -995,7 +1001,13 @@ pub fn handleSessions(
                 ) catch "{}\n";
                 try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
             },
-            .err => |err| try respondSessionError(req, err),
+            .err => |err| {
+                if (err == error.VramLimitExceeded) {
+                    try transport.respondControlVramTooSmall(req, backend.lastVramShortage());
+                } else {
+                    try respondSessionError(req, err);
+                }
+            },
             else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
@@ -1019,7 +1031,13 @@ pub fn handleSessions(
                     ) catch "{}\n";
                     try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
                 },
-                .err => |err| try respondSessionError(req, err),
+                .err => |err| {
+                    if (err == error.VramLimitExceeded) {
+                        try transport.respondControlVramTooSmall(req, backend.lastVramShortage());
+                    } else {
+                        try respondSessionError(req, err);
+                    }
+                },
                 else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
             }
             return;
@@ -1035,7 +1053,13 @@ pub fn handleSessions(
                     const resp_body = std.mem.print(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
                     try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
                 },
-                .err => |err| try respondSessionError(req, err),
+                .err => |err| {
+                    if (err == error.VramLimitExceeded) {
+                        try transport.respondControlVramTooSmall(req, backend.lastVramShortage());
+                    } else {
+                        try respondSessionError(req, err);
+                    }
+                },
                 else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
             }
             return;

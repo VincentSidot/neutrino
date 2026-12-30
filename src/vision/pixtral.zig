@@ -510,6 +510,19 @@ pub const PixtralEncoder = struct {
         return @as(u64, weight_slot_bytes) * 2 + sc.total_bytes;
     }
 
+    /// Safety headroom margin reserved above `total_vram_need` when borrowing VRAM (`#208`).
+    pub const vram_safety_margin_bytes: u64 = 128 * 1024 * 1024;
+
+    /// Ensures enough card VRAM for `total_vram_need`, asking `borrow` for `total_vram_need + vram_safety_margin_bytes` (`#208`).
+    pub fn acquireVramRoomWithProbe(
+        ceiling_bytes: u64,
+        total_vram_need: u64,
+        borrow: ?VramBorrowHook,
+        probe: cuda.transfer.CardVramProbe,
+    ) cuda.transfer.CeilingError!bool {
+        return cuda.transfer.ensureVramRoomWithProbe(ceiling_bytes, total_vram_need, vram_safety_margin_bytes, borrow, probe);
+    }
+
     /// Ephemerally encodes one or more raw RGB images into `[nx * ny, 3072]` F32
     /// embeddings via double-buffered layer streaming (`~135–300 MiB` peak VRAM,
     /// strictly `0 MiB` VRAM before and after return).
@@ -581,20 +594,11 @@ pub const PixtralEncoder = struct {
         const scratch = ScratchLayout.compute(max_patches, self.precision);
         const total_vram_need: u64 = @as(u64, weight_slot_bytes) * 2 + scratch.total_bytes;
 
-        // 2. Enforce strict <= 22 GiB total card VRAM ceiling (borrowing headroom via hook if needed).
-        var borrowed = false;
+        // 2. Enforce strict total card VRAM ceiling (borrowing headroom via hook if needed, #208).
+        const borrowed = try acquireVramRoomWithProbe(self.vram_ceiling_bytes, total_vram_need, borrow, cuda.transfer.live_vram_probe);
         defer if (borrowed) {
             if (borrow) |hook| hook.release(false);
         };
-        const safety_margin: u64 = 128 * 1024 * 1024;
-        const used0 = try cuda.transfer.usedVramBytes();
-        if (used0 + total_vram_need + safety_margin > self.vram_ceiling_bytes) {
-            if (borrow) |hook| {
-                const deficit = (used0 + total_vram_need + safety_margin) - self.vram_ceiling_bytes;
-                if (hook.acquire(deficit)) borrowed = true;
-            }
-            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram_need);
-        }
 
         // 3. Allocate ephemeral GPU arena (`2` weight slots + scratch) + pinned host staging + async copy stream.
         const arena_dev = try cuda.memory.alloc(total_vram_need);

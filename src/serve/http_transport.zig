@@ -6,6 +6,7 @@ const std = @import("std");
 const log = std.log.scoped(.http);
 const builtin = @import("builtin");
 const openai = @import("openai.zig");
+const vram_types = @import("vram_types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -530,6 +531,56 @@ pub fn respondJsonError(
     try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
 }
 
+/// Formats the canonical JSON error body for a `507 vram_too_small` refusal (`#208`).
+pub fn formatVramTooSmallJson(buf: *[512]u8, shortage: ?vram_types.VramShortage) []const u8 {
+    if (shortage) |sh| {
+        var msg_buf: [320]u8 = undefined;
+        const msg = sh.formatMessage(&msg_buf);
+        return std.mem.print(
+            buf,
+            "{{\"error\":{{\"code\":\"vram_too_small\",\"type\":\"insufficient_storage\",\"message\":\"{s}\",\"need_mib\":{d},\"available_mib\":{d}}}}}\n",
+            .{ msg, sh.need_mib, sh.available_mib },
+        ) catch "{\"error\":{\"code\":\"vram_too_small\",\"type\":\"insufficient_storage\",\"message\":\"not enough GPU VRAM for this request\"}}\n";
+    }
+    return "{\"error\":{\"code\":\"vram_too_small\",\"type\":\"insufficient_storage\",\"message\":\"not enough GPU VRAM for this request\"}}\n";
+}
+
+/// Sends an HTTP `507 Insufficient Storage` JSON response naming what VRAM was needed and what was free (`#208`).
+pub fn respondVramTooSmall(
+    req: *std.http.Server.Request,
+    shortage: ?vram_types.VramShortage,
+) std.http.Server.Request.ExpectContinueError!void {
+    var buf: [512]u8 = undefined;
+    const body = formatVramTooSmallJson(&buf, shortage);
+    try req.respond(body, .{ .status = .insufficient_storage, .extra_headers = &json_headers });
+}
+
+/// Sends an HTTP `507 Insufficient Storage` JSON response on control routes (no wildcard CORS, `#208`).
+pub fn respondControlVramTooSmall(
+    req: *std.http.Server.Request,
+    shortage: ?vram_types.VramShortage,
+) std.http.Server.Request.ExpectContinueError!void {
+    var buf: [512]u8 = undefined;
+    const body = formatVramTooSmallJson(&buf, shortage);
+    try req.respond(body, .{ .status = .insufficient_storage, .extra_headers = &control_json_headers });
+}
+
+/// Emits a terminal SSE `vram_too_small` error event with `need_mib` & `available_mib` followed by `data: [DONE]` (`#208`).
+pub fn writeSseVramTooSmallAndEnd(
+    bw: *std.http.BodyWriter,
+    shortage: ?vram_types.VramShortage,
+) std.Io.Writer.Error!void {
+    var json_buf: [512]u8 = undefined;
+    const body_nl = formatVramTooSmallJson(&json_buf, shortage);
+    const body = std.mem.trimEnd(u8, body_nl, "\n");
+    try bw.writer.writeAll("data: ");
+    try bw.writer.writeAll(body);
+    try bw.writer.writeAll("\n\ndata: [DONE]\n\n");
+    try bw.writer.flush();
+    try bw.flush();
+    try bw.end();
+}
+
 /// Emits a terminal SSE error event with an explicit message followed by `data: [DONE]` (`#191`).
 pub fn writeSseErrorMessageAndEnd(bw: *std.http.BodyWriter, msg: []const u8) std.Io.Writer.Error!void {
     var buf: [512]u8 = undefined;
@@ -637,4 +688,25 @@ test "findHeaderInBytes parses valid headers and always terminates on random or 
         rng.bytes(buf[0..len]);
         _ = findHeaderInBytes(buf[0..len], "x-request-id");
     }
+}
+
+test "formatVramTooSmallJson encodes 507 vram_too_small with need_mib and available_mib (#208)" {
+    const gpa = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+
+    const with_sh = formatVramTooSmallJson(&buf, .{ .need_mib = 1028, .available_mib = 400, .ceiling_mib = 23_098 });
+    var p1 = try std.json.parseFromSlice(std.json.Value, gpa, with_sh, .{});
+    defer p1.deinit();
+    const err_obj = p1.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("vram_too_small", err_obj.get("code").?.string);
+    try std.testing.expectEqualStrings("insufficient_storage", err_obj.get("type").?.string);
+    try std.testing.expectEqual(@as(i64, 1028), err_obj.get("need_mib").?.integer);
+    try std.testing.expectEqual(@as(i64, 400), err_obj.get("available_mib").?.integer);
+    try std.testing.expect(std.mem.find(u8, err_obj.get("message").?.string, "1028 MiB") != null);
+    try std.testing.expect(std.mem.find(u8, err_obj.get("message").?.string, "400 MiB") != null);
+
+    const no_sh = formatVramTooSmallJson(&buf, null);
+    var p2 = try std.json.parseFromSlice(std.json.Value, gpa, no_sh, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("vram_too_small", p2.value.object.get("error").?.object.get("code").?.string);
 }

@@ -643,6 +643,12 @@ pub const LlmBackend = struct {
         return f(self.ptr);
     }
 
+    /// Returns details of the most recent ephemeral stage VRAM shortage, if any (`#208`).
+    pub fn lastVramShortage(self: LlmBackend) ?vram_arbiter.VramShortage {
+        const arb = self.arbiter() orelse return null;
+        return arb.lastShortage();
+    }
+
     /// Executes a multi-client session/cache control RPC when supported.
     pub fn runControl(self: LlmBackend, op: hub_mod.ControlOp) ?hub_mod.ControlResult {
         const f = self.vtable.runControl orelse return null;

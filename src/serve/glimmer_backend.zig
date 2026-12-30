@@ -439,7 +439,7 @@ pub const GlimmerBackend = struct {
                 const est_bytes = vision.GlimmerVisionEncoder.estimateVramBytes(miss_imgs.items);
                 const room_hook = if (req.progress) |rp| rp.asRoomHook() else null;
                 const lease = self.activeArbiter().acquireWithRoom(.vision, est_bytes, self.base.nowMs(), room_hook);
-                if (!lease.granted) return error.OutOfMemory;
+                if (!lease.granted) return error.VramLimitExceeded;
                 vis_lease = lease;
                 defer if (vis_lease) |l| {
                     self.activeArbiter().release(l, false, self.base.nowMs());
@@ -460,9 +460,14 @@ pub const GlimmerBackend = struct {
                     .ctx = rp,
                     .onProgressFn = rp.asVisionHook().onProgressFn,
                 } else null;
-                const encoded = ve.encodeBatchWithProgress(self.base.gpa, miss_imgs.items, self.adapter.eng.stream, null, vis_prog) catch |err| return switch (err) {
-                    error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
-                    else => error.CallbackFailed,
+                const encoded = ve.encodeBatchWithProgress(self.base.gpa, miss_imgs.items, self.adapter.eng.stream, null, vis_prog) catch |err| {
+                    if (err == error.VramLimitExceeded) {
+                        const ceil_mib = ve.vram_ceiling_bytes >> 20;
+                        const used_mib: u64 = if (cuda.transfer.usedVramBytes()) |u| (u >> 20) else |_| self.activeArbiter().statusSnapshot().card_used_mib;
+                        self.activeArbiter().recordShortage((est_bytes + (1 << 20) - 1) >> 20, ceil_mib -| used_mib);
+                        return error.VramLimitExceeded;
+                    }
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
                 };
                 defer {
                     for (encoded) |*img| img.deinit(self.base.gpa);

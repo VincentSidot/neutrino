@@ -564,6 +564,19 @@ pub const VisionEncoder = struct {
         };
     }
 
+    /// Safety headroom margin reserved above `total_vram_need` when borrowing VRAM (`#208`).
+    pub const vram_safety_margin_bytes: u64 = 128 * 1024 * 1024;
+
+    /// Ensures enough card VRAM for `total_vram_need`, asking `borrow` for `total_vram_need + vram_safety_margin_bytes` (`#208`).
+    pub fn acquireVramRoomWithProbe(
+        ceiling_bytes: u64,
+        total_vram_need: u64,
+        borrow: ?VramBorrowHook,
+        probe: cuda.transfer.CardVramProbe,
+    ) cuda.transfer.CeilingError!bool {
+        return cuda.transfer.ensureVramRoomWithProbe(ceiling_bytes, total_vram_need, vram_safety_margin_bytes, borrow, probe);
+    }
+
     /// Encode one or more raw RGB images ephemerally: loads mmproj weights
     /// once into temporary VRAM (respecting `vram_ceiling_bytes`, optionally
     /// borrowing VRAM via `borrow`), encodes every image, copies embeddings to
@@ -611,21 +624,11 @@ pub const VisionEncoder = struct {
         const scratch = self.scratchLayout(max_patches);
         const total_vram_need: u64 = alignUp(self.weights_bytes, 256) + scratch.total_bytes;
 
-        // 2. Enforce strict <= 22 GiB total card VRAM ceiling (borrowing elastic slabs if needed).
-        var borrowed = false;
+        // 2. Enforce strict total card VRAM ceiling (borrowing elastic slabs if needed, #208).
+        const borrowed = try acquireVramRoomWithProbe(self.vram_ceiling_bytes, total_vram_need, borrow, cuda.transfer.live_vram_probe);
         defer if (borrowed) {
             if (borrow) |hook| hook.release(false);
         };
-
-        const safety_margin: u64 = 128 * 1024 * 1024;
-        const used0 = try cuda.transfer.usedVramBytes();
-        if (used0 + total_vram_need + safety_margin > self.vram_ceiling_bytes) {
-            if (borrow) |hook| {
-                const deficit = (used0 + total_vram_need + safety_margin) - self.vram_ceiling_bytes;
-                if (hook.acquire(deficit)) borrowed = true;
-            }
-            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram_need);
-        }
 
         // 3. Allocate ephemeral device arena (weights + scratch), guaranteed freed on exit.
         const arena_dev = try cuda.memory.alloc(total_vram_need);
@@ -854,20 +857,10 @@ pub const VisionEncoder = struct {
         const scratch = self.scratchLayout(n_patches);
         const total_vram_need: u64 = alignUp(self.weights_bytes, 256) + scratch.total_bytes;
 
-        var borrowed = false;
+        const borrowed = try acquireVramRoomWithProbe(self.vram_ceiling_bytes, total_vram_need, borrow, cuda.transfer.live_vram_probe);
         defer if (borrowed) {
             if (borrow) |hook| hook.release(false);
         };
-
-        const safety_margin: u64 = 128 * 1024 * 1024;
-        const used0 = try cuda.transfer.usedVramBytes();
-        if (used0 + total_vram_need + safety_margin > self.vram_ceiling_bytes) {
-            if (borrow) |hook| {
-                const deficit = (used0 + total_vram_need + safety_margin) - self.vram_ceiling_bytes;
-                if (hook.acquire(deficit)) borrowed = true;
-            }
-            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram_need);
-        }
 
         const arena_dev = try cuda.memory.alloc(total_vram_need);
         defer cuda.memory.free(arena_dev) catch |err| log.warn("vision arena free failed: {t}", .{err});

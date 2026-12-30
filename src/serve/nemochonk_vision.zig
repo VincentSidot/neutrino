@@ -242,11 +242,13 @@ pub fn scoreBatchLocked(
 
     if (miss_imgs.items.len > 0) {
         const pe = ensureEncoder(gpa, io, enc_slot, model_dir, vram_ceiling_mib) catch |err| return switch (err) {
-            error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+            error.OutOfMemory => error.OutOfMemory,
+            error.VramLimitExceeded => error.VramLimitExceeded,
             else => error.CallbackFailed,
         };
         const encoded = pe.encodeBatch(gpa, miss_imgs.items, adapter.eng.stream, null) catch |err| return switch (err) {
-            error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+            error.OutOfMemory => error.OutOfMemory,
+            error.VramLimitExceeded => error.VramLimitExceeded,
             else => error.CallbackFailed,
         };
         defer {
@@ -289,7 +291,8 @@ pub fn scoreBatchLocked(
         adapter.scoreVisionClauses(base_prefix.items, flat_embeds, tok.image_token_id, suffixes, yes_id, no_id, raw_logits) catch |err| return switch (err) {
             error.ContextFull, error.ContextExceeded => error.ContextExceeded,
             error.EmptyPrompt => error.EmptyPrompt,
-            error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+            error.OutOfMemory => error.OutOfMemory,
+            error.VramLimitExceeded => error.VramLimitExceeded,
             else => error.CallbackFailed,
         };
         const dst = out_scores[img_i * clauses.len ..][0..clauses.len];

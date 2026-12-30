@@ -339,6 +339,46 @@ pub const VramLoadRefusal = struct {
     }
 };
 
+/// Structured VRAM shortage recorded when an ephemeral request stage (e.g. vision encode) fails with `VramLimitExceeded` (`#208`).
+pub const VramShortage = struct {
+    need_mib: u64 = 0,
+    available_mib: u64 = 0,
+    ceiling_mib: u64 = 0,
+
+    /// Packs `(need_mib, available_mib)` into a non-zero `u64` for lock-free atomic storage (`0` means no shortage).
+    pub fn pack(need_mib: u64, available_mib: u64) u64 {
+        const hi: u64 = @max(@as(u64, 1), @min(need_mib, std.math.maxInt(u32)));
+        const lo: u64 = @min(available_mib, std.math.maxInt(u32));
+        return (hi << 32) | lo;
+    }
+
+    /// Unpacks a previously stored `u64` into a `VramShortage` (`null` when `raw == 0`).
+    pub fn unpack(raw: u64, ceiling_mib: u64) ?VramShortage {
+        if (raw == 0) return null;
+        return .{
+            .need_mib = raw >> 32,
+            .available_mib = raw & 0xffff_ffff,
+            .ceiling_mib = ceiling_mib,
+        };
+    }
+
+    /// Formats a clear refusal sentence naming what was needed and what was free (`#208`).
+    pub fn formatMessage(self: *const VramShortage, buf: *[320]u8) []const u8 {
+        if (self.ceiling_mib > 0) {
+            return std.mem.print(
+                buf,
+                "not enough GPU VRAM for this request (need {d} MiB, {d} MiB available under {d} MiB limit)",
+                .{ self.need_mib, self.available_mib, self.ceiling_mib },
+            ) catch "not enough GPU VRAM for this request";
+        }
+        return std.mem.print(
+            buf,
+            "not enough GPU VRAM for this request (need {d} MiB, {d} MiB available)",
+            .{ self.need_mib, self.available_mib },
+        ) catch "not enough GPU VRAM for this request";
+    }
+};
+
 /// Internal per-resource slot state owned by `VramArbiter` (`#88`, `#190`, `#191`).
 pub const ResourceSlot = struct {
     registered: bool = false,

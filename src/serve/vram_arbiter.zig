@@ -78,6 +78,8 @@ pub const AutoVramTickResult = types.AutoVramTickResult;
 pub const PolicyBounds = types.PolicyBounds;
 /// Structured refusal diagnostics when a model cannot fit under the live VRAM limit (`#191`).
 pub const VramLoadRefusal = types.VramLoadRefusal;
+/// Structured VRAM shortage diagnostics when an ephemeral stage fails with `VramLimitExceeded` (`#208`).
+pub const VramShortage = types.VramShortage;
 /// Probes live GPU `card_total_mib` from CUDA (`#192`).
 pub const probeCardTotalMib = cuda.transfer.probeCardTotalMib;
 
@@ -101,24 +103,20 @@ pub const VramArbiter = struct {
     /// Cooldown in ms before growing MoE slabs back after card VRAM falls below low-water.
     vram_grow_cooldown_ms: u64 = 2_000,
     low_water_since_ms: ?i64 = null,
-
     /// Hard minimum MoE VRAM floor in MiB (never auto-shrunk below this).
     moe_min_mib: u64 = 0,
     /// Cheap MoE knee drop (MiB) used before evicting warm auxiliary engines when hit_rate >= 0.98.
     moe_knee_drop_mib: u64 = 4_096,
     /// Hard minimum `llm.kv_hot` VRAM floor in MiB.
     kv_hot_min_mib: u64 = 0,
-
     /// Global pinned host RAM budget in MiB (`0` = unlimited) and eviction hysteresis.
     max_pinned_mib: u64 = 0,
     pinned_hysteresis_mib: u64 = 1_024,
-
     elastic: ?ElasticHook = null,
     kv_elastic: ?KvElasticHook = null,
     mem_info: ?MemInfoHook = null,
     ram_info: ?RamInfoHook = null,
     llm_footprint: ?LlmFootprintHook = null,
-
     slots: [ResourceId.count]ResourceSlot = @splat(.{}),
     predictor: predictor_mod.Predictor = predictor_mod.Predictor.init(),
     event_ring: EventRing = .{},
@@ -127,14 +125,10 @@ pub const VramArbiter = struct {
     active_model_len: u8 = 0,
     loading_model_buf: [128]u8 = @splat(0),
     loading_model_len: u8 = 0,
-
-    /// Last observed card VRAM sample (cached for `/v1/vram/status`).
     last_card_used_mib: u64 = 0,
     last_card_total_mib: u64 = 0,
-
-    /// Lock-free count of active real-time audio (`stt`/`tts`/`jev`) GPU leases.
     audio_active: std.atomic.Value(u32) = .init(0),
-    /// Active multi-stage job holds inhibiting MoE regrowth (shrinking remains allowed, `#183`).
+    last_shortage_packed: std.atomic.Value(u64) = .init(0),
     grow_hold_count: u32 = 0,
     preload_cond: std.Io.Condition = .init,
     dma_worker: ?*dma_worker_mod.DmaWorker = null,
@@ -151,6 +145,16 @@ pub const VramArbiter = struct {
             self.grow_hold_count -= 1;
             if (self.grow_hold_count == 0) self.regrowMoeToCeilingLocked(true);
         }
+    }
+
+    /// Records an ephemeral stage VRAM shortage (`need_mib`, `available_mib`) for HTTP `507` reporting (`#208`).
+    pub fn recordShortage(self: *VramArbiter, need_mib: u64, available_mib: u64) void {
+        self.last_shortage_packed.store(types.VramShortage.pack(need_mib, available_mib), .release);
+    }
+
+    /// Returns the most recent recorded VRAM shortage, if any (`#208`).
+    pub fn lastShortage(self: *const VramArbiter) ?VramShortage {
+        return types.VramShortage.unpack(self.last_shortage_packed.load(.acquire), self.vram_ceiling_mib);
     }
 
     /// Attaches or detaches the background `copy_stream` DMA worker (`#88` Lot 3.4).
@@ -481,32 +485,25 @@ pub const VramArbiter = struct {
                         return .{ .res = res, .requested_bytes = s.streaming_fallback_bytes, .granted = true, .streaming_fallback = true };
                     }
                 }
+                const avail_mib: u64 = if (self.queryCardMemLocked()) |sm| self.vram_ceiling_mib -| sm.used_mib else self.vram_ceiling_mib -| self.last_card_used_mib;
+                self.last_shortage_packed.store(types.VramShortage.pack((need_bytes + (1 << 20) - 1) >> 20, avail_mib), .release);
                 self.room_hook = null;
                 self.mu.unlock(self.io);
                 return .{ .res = res, .requested_bytes = need_bytes, .granted = false };
             }
             self.room_hook = null;
         }
-
+        self.last_shortage_packed.store(0, .release);
         s.registered = true;
         s.active_leases += 1;
         if (res.isRealTimeAudio()) _ = self.audio_active.fetchAdd(1, .acq_rel);
         s.last_used_ms = now_ms;
         if (need_bytes > s.vram_bytes) s.vram_bytes = need_bytes;
-        if (!was_in_vram) {
-            s.total_reloads += 1;
-        }
+        if (!was_in_vram) s.total_reloads += 1;
         s.state = .gpu_resident;
-        if (prev_state != .gpu_resident) {
-            self.pushEventLocked(res, prev_state, .gpu_resident, s.vram_bytes, s.pinned_bytes, .request, now_ms);
-        }
+        if (prev_state != .gpu_resident) self.pushEventLocked(res, prev_state, .gpu_resident, s.vram_bytes, s.pinned_bytes, .request, now_ms);
         self.mu.unlock(self.io);
-
-        return .{
-            .res = res,
-            .requested_bytes = need_bytes,
-            .granted = true,
-        };
+        return .{ .res = res, .requested_bytes = need_bytes, .granted = true };
     }
 
     /// Releases an active `Lease`. When `stay_resident == false` (or `mode == .ephemeral`)

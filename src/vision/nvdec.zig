@@ -478,6 +478,19 @@ pub const NvdecSession = struct {
     parser: VideoParser,
     state: *CallbackState,
 
+    /// Safety headroom margin reserved above `need_vram` when borrowing VRAM (`#208`).
+    pub const vram_safety_margin_bytes: u64 = 64 * 1024 * 1024;
+
+    /// Ensures enough card VRAM for `need_vram`, asking `borrow` for `need_vram + vram_safety_margin_bytes` (`#208`).
+    pub fn acquireVramRoomWithProbe(
+        ceiling_bytes: u64,
+        need_vram: u64,
+        borrow: ?ResourceHook,
+        probe: cuda.transfer.CardVramProbe,
+    ) cuda.transfer.CeilingError!bool {
+        return cuda.transfer.ensureVramRoomWithProbe(ceiling_bytes, need_vram, vram_safety_margin_bytes, borrow, probe);
+    }
+
     /// Creates an NVDEC parser session bound to `cuda_ctx`. The underlying
     /// hardware decoder surfaces are created lazily upon receiving the first
     /// SPS/sequence header (respecting `cfg.vram_ceiling_bytes`).
@@ -657,21 +670,16 @@ fn onSequenceCallback(user_data: ?*anyopaque, fmt: *VideoFormat) callconv(.c) c_
         st.decoder = null;
     }
 
-    const used = cuda.transfer.usedVramBytes() catch |err| {
+    const borrowed = NvdecSession.acquireVramRoomWithProbe(
+        st.cfg.vram_ceiling_bytes,
+        need_vram,
+        st.borrow_hook,
+        cuda.transfer.live_vram_probe,
+    ) catch |err| {
         st.last_error = err;
         return 0;
     };
-    const safety_margin: u64 = 64 * 1024 * 1024;
-    if (used + need_vram + safety_margin > st.cfg.vram_ceiling_bytes) {
-        if (st.borrow_hook) |hook| {
-            const deficit = (used + need_vram + safety_margin) - st.cfg.vram_ceiling_bytes;
-            if (hook.acquire(deficit)) st.borrowed = true;
-        }
-        cuda.transfer.checkVramCeiling(st.cfg.vram_ceiling_bytes, need_vram) catch {
-            st.last_error = error.VramLimitExceeded;
-            return 0;
-        };
-    }
+    if (borrowed) st.borrowed = true;
 
     const disp_w = fmt.displayWidth();
     const disp_h = fmt.displayHeight();

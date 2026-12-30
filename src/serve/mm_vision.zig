@@ -354,13 +354,16 @@ pub fn encodeAndSpliceImagesWithProgress(
         try self.main_gpu.wait();
         self.bindArbiterElastic();
         const arb = self.activeArbiter();
+        ve.vram_ceiling_bytes = arb.livePolicyBounds().ceiling_mib << 20;
         const BorrowRelay = struct {
             arb: *vram_arbiter.VramArbiter,
             io: std.Io,
             room_hook: ?progress.RoomProgressHook,
             lease: vram_arbiter.Lease = .{ .res = .vision_vit, .kind = .vision, .requested_bytes = 0, .granted = false },
+            last_need_bytes: u64 = 0,
             fn acquire(raw: *anyopaque, need: u64) bool {
                 const r: *@This() = @ptrCast(@alignCast(raw));
+                r.last_need_bytes = need;
                 const now: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(r.io).nanoseconds, std.time.ns_per_ms));
                 r.lease = r.arb.acquireWithRoom(.vision, need, now, r.room_hook);
                 return r.lease.granted;
@@ -386,7 +389,15 @@ pub fn encodeAndSpliceImagesWithProgress(
             .ctx = rp,
             .onProgressFn = rp.asVisionHook().onProgressFn,
         } else null;
-        const fresh = try ve.encodeBatchWithProgress(self.gpa, self.io, miss_imgs.items, null, borrow_hook, vis_prog);
+        const fresh = ve.encodeBatchWithProgress(self.gpa, self.io, miss_imgs.items, null, borrow_hook, vis_prog) catch |err| {
+            if (err == error.VramLimitExceeded) {
+                const ceil_mib = ve.vram_ceiling_bytes >> 20;
+                const used_mib: u64 = if (cuda.transfer.usedVramBytes()) |u| (u >> 20) else |_| arb.statusSnapshot().card_used_mib;
+                const need_mib: u64 = (relay.last_need_bytes + (1 << 20) - 1) >> 20;
+                arb.recordShortage(need_mib, ceil_mib -| used_mib);
+            }
+            return err;
+        };
         defer self.gpa.free(fresh);
         for (fresh, miss_indices.items) |enc, dst_i| {
             encoded[dst_i] = enc;

@@ -1,6 +1,8 @@
 //! Deterministic CPU-only unit tests for `VramArbiter v2` (`#88`).
 
 const std = @import("std");
+const cuda = @import("cuda");
+const vision = @import("vision");
 const vram_arbiter = @import("vram_arbiter.zig");
 
 const VramArbiter = vram_arbiter.VramArbiter;
@@ -553,4 +555,118 @@ test "unregister(.vision) clears pinned_host, emits unload EventRing transition,
     try std.testing.expectEqual(Residency.pinned_host, last.from);
     try std.testing.expectEqual(Residency.cold, last.to);
     try std.testing.expectEqual(vram_arbiter.EventCause.unload, last.cause);
+}
+
+test "all four vision callers borrow total need + margin and obtain enough room at 0, 100, 400, 1000 MiB free (#208)" {
+    const io = std.testing.io;
+    const ceiling_mib: u64 = 23_098;
+    const ceiling_bytes: u64 = ceiling_mib << 20;
+
+    const probe_adapter = struct {
+        fn usedBytes(raw: ?*anyopaque) cuda.Error!u64 {
+            const card: *MockCard = @ptrCast(@alignCast(raw.?));
+            return card.usedMib() << 20;
+        }
+        fn checkCeiling(raw: ?*anyopaque, ceil_b: u64, need_b: u64) cuda.transfer.CeilingError!void {
+            const card: *MockCard = @ptrCast(@alignCast(raw.?));
+            if ((card.usedMib() << 20) + need_b > ceil_b) return error.VramLimitExceeded;
+        }
+    };
+
+    const Caller = struct {
+        name: []const u8,
+        need_mib: u64,
+        margin_mib: u64,
+        acquireFn: *const fn (u64, u64, ?cuda.transfer.ResourceHook, cuda.transfer.CardVramProbe) cuda.transfer.CeilingError!bool,
+    };
+
+    const callers = [_]Caller{
+        .{ .name = "encoder", .need_mib = 900, .margin_mib = vision.VisionEncoder.vram_safety_margin_bytes >> 20, .acquireFn = vision.VisionEncoder.acquireVramRoomWithProbe },
+        .{ .name = "pixtral", .need_mib = 280, .margin_mib = vision.PixtralEncoder.vram_safety_margin_bytes >> 20, .acquireFn = vision.PixtralEncoder.acquireVramRoomWithProbe },
+        .{ .name = "nvdec", .need_mib = 420, .margin_mib = vision.NvdecSession.vram_safety_margin_bytes >> 20, .acquireFn = vision.NvdecSession.acquireVramRoomWithProbe },
+        .{ .name = "ofa", .need_mib = 350, .margin_mib = vision.OfaSession.vram_safety_margin_bytes >> 20, .acquireFn = vision.OfaSession.acquireVramRoomWithProbe },
+    };
+
+    for (callers) |caller| {
+        for ([_]u64{ 0, 100, 400, 1_000 }) |free_mib| {
+            const used_before = ceiling_mib - free_mib;
+            const moe_start: u64 = 16_120;
+            const kv_start: u64 = 2_000;
+            var card: MockCard = .{
+                .total_mib = 24_576,
+                .external_mib = used_before - moe_start - kv_start,
+                .moe_mib = moe_start,
+                .max_moe_mib = moe_start,
+                .kv_mib = kv_start,
+            };
+            try std.testing.expectEqual(used_before, card.usedMib());
+
+            var arb = VramArbiter.init(io, ceiling_mib);
+            arb.setMemInfoHook(.{ .ctx = &card, .queryFn = MockCard.queryMem });
+            arb.setElasticHook(.{
+                .ctx = &card,
+                .currentMoeMib = MockCard.currentMoe,
+                .setMoeMib = MockCard.setMoe,
+                .hitRateFn = MockCard.hitRate,
+                .slab_bytes = 104 << 20,
+                .max_moe_mib = moe_start,
+            });
+            arb.register(.vision, .{ .initial_state = .pinned_host, .mode = .ephemeral, .pinned_bytes = 454 << 20 });
+
+            const hook = arb.asResourceHook(.vision);
+            const probe: cuda.transfer.CardVramProbe = .{
+                .ctx = &card,
+                .usedBytesFn = probe_adapter.usedBytes,
+                .checkCeilingFn = probe_adapter.checkCeiling,
+            };
+
+            const borrowed = try caller.acquireFn(ceiling_bytes, caller.need_mib << 20, hook, probe);
+            defer if (borrowed) hook.release(false);
+
+            // Obtained room MUST be sufficient to allocate `need_mib` under `ceiling_mib` every time.
+            try std.testing.expect(card.usedMib() + caller.need_mib <= ceiling_mib);
+            if (free_mib < caller.need_mib + caller.margin_mib) {
+                try std.testing.expect(borrowed);
+            }
+        }
+    }
+
+    // Refusal path: when MoE cannot shrink below floor, returns VramLimitExceeded and records exact shortage.
+    {
+        const free_mib: u64 = 400;
+        const used_before = ceiling_mib - free_mib;
+        var card: MockCard = .{
+            .total_mib = 24_576,
+            .external_mib = used_before - 16_120 - 2_000,
+            .moe_mib = 16_120,
+            .max_moe_mib = 16_120,
+            .kv_mib = 2_000,
+        };
+        var arb = VramArbiter.init(io, ceiling_mib);
+        arb.moe_min_mib = 16_120;
+        arb.setMemInfoHook(.{ .ctx = &card, .queryFn = MockCard.queryMem });
+        arb.setElasticHook(.{
+            .ctx = &card,
+            .currentMoeMib = MockCard.currentMoe,
+            .setMoeMib = MockCard.setMoe,
+            .hitRateFn = MockCard.hitRate,
+            .slab_bytes = 104 << 20,
+            .max_moe_mib = 16_120,
+        });
+        arb.register(.vision, .{ .initial_state = .pinned_host, .mode = .ephemeral });
+
+        const hook = arb.asResourceHook(.vision);
+        const probe: cuda.transfer.CardVramProbe = .{
+            .ctx = &card,
+            .usedBytesFn = probe_adapter.usedBytes,
+            .checkCeilingFn = probe_adapter.checkCeiling,
+        };
+        try std.testing.expectError(
+            error.VramLimitExceeded,
+            vision.VisionEncoder.acquireVramRoomWithProbe(ceiling_bytes, 900 << 20, hook, probe),
+        );
+        const sh = arb.lastShortage() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, 900 + (vision.VisionEncoder.vram_safety_margin_bytes >> 20)), sh.need_mib);
+        try std.testing.expectEqual(free_mib, sh.available_mib);
+    }
 }

@@ -968,6 +968,7 @@ pub const MultiClientHub = struct {
                         log.err("vision encode failed: {t}", .{err});
                         const mapped: session.Error = switch (err) {
                             error.OutOfMemory => error.OutOfMemory,
+                            error.VramLimitExceeded => error.VramLimitExceeded,
                             error.ContextExceeded => error.ContextExceeded,
                             error.ImageCountMismatch => error.ImageCountMismatch,
                             else => error.CallbackFailed,

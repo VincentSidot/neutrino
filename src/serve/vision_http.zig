@@ -339,6 +339,11 @@ pub fn handleScore(
 
             const stats = backend.generate(prompt_ids, gen_opts, null, null, &img_slice) catch |err| {
                 log.warn("vision score #{d} img {d} clause {d} failed: {t}", .{ req_id, img_idx, idx, err });
+                if (err == error.VramLimitExceeded) {
+                    const shortage = if (@hasDecl(@TypeOf(backend), "lastVramShortage")) backend.lastVramShortage() else null;
+                    try transport.respondVramTooSmall(req, shortage);
+                    return;
+                }
                 const status: std.http.Status = switch (err) {
                     error.ContextExceeded, error.EmptyPrompt => .bad_request,
                     else => .internal_server_error,
@@ -405,6 +410,11 @@ const Qwen4ScoreShim = struct {
     /// True when multimodal vision encoding is active.
     pub fn hasVision(self: Qwen4ScoreShim) bool {
         return self.backend.hasVision();
+    }
+
+    /// Returns the most recent VRAM shortage recorded by the backend's arbiter (`#208`).
+    pub fn lastVramShortage(self: Qwen4ScoreShim) ?@import("vram_types.zig").VramShortage {
+        return self.backend.lastVramShortage();
     }
 
     /// Forwards 1-pass VQAScore generation through `LlmBackend.generate`.
@@ -537,6 +547,10 @@ pub fn handleScoreBackend(
         const raw_scores = try ra.alloc(llm_backend.VisionClauseScore, decoded.len * payload.clauses.len);
         backend.scoreVisionBatch(ra, decoded, payload.clauses, raw_scores) catch |err| {
             log.warn("vision score #{d} failed: {t}", .{ req_id, err });
+            if (err == error.VramLimitExceeded) {
+                try transport.respondVramTooSmall(req, backend.lastVramShortage());
+                return;
+            }
             const status: std.http.Status = switch (err) {
                 error.ContextExceeded, error.EmptyPrompt => .bad_request,
                 else => .internal_server_error,

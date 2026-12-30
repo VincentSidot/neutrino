@@ -26,6 +26,7 @@ pub const LoopMetrics = loop_detector.LoopMetrics;
 /// Base errors shared by `DefaultSession` and `ContinuousScheduler`.
 pub const Error = error{
     OutOfMemory,
+    VramLimitExceeded,
     EmptyPrompt,
     ContextExceeded,
     ImageCountMismatch,

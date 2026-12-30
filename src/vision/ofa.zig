@@ -445,6 +445,19 @@ pub const OfaSession = struct {
         return input_pair + flow_bytes + hw_internal;
     }
 
+    /// Safety headroom margin reserved above `need_vram` when borrowing VRAM (`#208`).
+    pub const vram_safety_margin_bytes: u64 = 64 * 1024 * 1024;
+
+    /// Ensures enough card VRAM for `need_vram`, asking `borrow` for `need_vram + vram_safety_margin_bytes` (`#208`).
+    pub fn acquireVramRoomWithProbe(
+        ceiling_bytes: u64,
+        need_vram: u64,
+        borrow: ?ResourceHook,
+        probe: cuda.transfer.CardVramProbe,
+    ) cuda.transfer.CeilingError!bool {
+        return cuda.transfer.ensureVramRoomWithProbe(ceiling_bytes, need_vram, vram_safety_margin_bytes, borrow, probe);
+    }
+
     /// Initializes a hardware OFA session bound to `cuda_ctx`, checking
     /// `cfg.vram_ceiling_bytes` (and optionally leasing headroom via `borrow`).
     pub fn init(
@@ -460,20 +473,10 @@ pub const OfaSession = struct {
         }
 
         const need_vram = estimateVramBytes(cfg);
-        var borrowed = false;
+        const borrowed = try acquireVramRoomWithProbe(cfg.vram_ceiling_bytes, need_vram, borrow, cuda.transfer.live_vram_probe);
         errdefer if (borrowed) {
             if (borrow) |hook| hook.release(false);
         };
-
-        const used0 = try cuda.transfer.usedVramBytes();
-        const safety_margin: u64 = 64 * 1024 * 1024;
-        if (used0 + need_vram + safety_margin > cfg.vram_ceiling_bytes) {
-            if (borrow) |hook| {
-                const deficit = (used0 + need_vram + safety_margin) - cfg.vram_ceiling_bytes;
-                if (hook.acquire(deficit)) borrowed = true;
-            }
-            try cuda.transfer.checkVramCeiling(cfg.vram_ceiling_bytes, need_vram);
-        }
 
         var lib = try OfaLib.load();
         errdefer lib.close();

@@ -13,16 +13,20 @@ Usage:
                                    [--with-cancel-check]
 """
 import argparse
+import base64
 import json
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
+import zlib
 
 DEFAULT_MODELS = [
     "nemochonk-nano-95b-a7b-g8i8",
@@ -31,11 +35,41 @@ DEFAULT_MODELS = [
     "muse-glimmer-1.5-30b",
 ]
 
+VISION_MODELS = {
+    "nemochonk-nano-95b-a7b-g8i8",
+    "nemochonk-nano-95b-a7b-g8i8-heretic",
+    "qwen4-35b-a3b",
+}
+
 QUESTIONS = [
     ("What is the capital of France? Reply with ONLY the city name.", ["paris"]),
     ("What is 17 * 23? Reply with ONLY the number.", ["391"]),
     ("What is the chemical symbol for gold? Reply with ONLY the symbol.", ["au"]),
 ]
+
+
+def make_red_circle_png_b64(width: int = 512, height: int = 512) -> str:
+    """Generate a solid red circle on white background as a base64 PNG (`#208`)."""
+    cx, cy = width // 2, height // 2
+    r2 = (min(width, height) // 3) ** 2
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        dy2 = (y - cy) * (y - cy)
+        for x in range(width):
+            dx = x - cx
+            if dx * dx + dy2 <= r2:
+                rows.extend(b"\xe6\x1e\x1e")
+            else:
+                rows.extend(b"\xff\xff\xff")
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
 
 
 def nvidia_sample() -> tuple[int, int, int]:
@@ -62,8 +96,15 @@ def req_json(
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw}
 
 
 def wait_ready(base_url: str, timeout: float = 30.0) -> None:
@@ -101,8 +142,46 @@ def ask_question(base_url: str, model: str, prompt: str, max_tokens: int = 128) 
     return text, met["recent"][-1]
 
 
-def check_model(base_url: str, model: str) -> bool:
-    """Load `model` and verify all 3 known-answer questions."""
+def ask_vision_question_raw(base_url: str, model: str, png_b64: str) -> tuple[int, dict]:
+    """Send one multimodal picture chat completion and return `(http_status, parsed_json)` (`#208`)."""
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                    {
+                        "type": "text",
+                        "text": "What color and shape is centered in this image? Reply in 2-5 words.",
+                    },
+                ],
+            }
+        ],
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "reasoning_effort": "low",
+        "thinking_budget_tokens": 64,
+        "stream": False,
+        "no_disk_cache": True,
+        "cache_policy": "ephemeral",
+    }
+    return req_json(base_url, "POST", "/v1/chat/completions", payload)
+
+
+def ask_vision_question(base_url: str, model: str, png_b64: str) -> tuple[str, dict]:
+    """Run one multimodal picture question while the card is full (`#208`)."""
+    st, resp = ask_vision_question_raw(base_url, model, png_b64)
+    if st != 200:
+        raise RuntimeError(f"{model} vision chat failed: HTTP {st}: {resp}")
+    msg = resp["choices"][0]["message"]
+    text = (msg.get("content") or "").strip()
+    _, met = req_json(base_url, "GET", "/v1/metrics")
+    return text, met["recent"][-1]
+
+
+def check_model(base_url: str, model: str, png_b64: str, png_tall_b64: str) -> bool:
+    """Load `model` and verify all 3 known-answer questions plus full-card vision checks (`#207`, `#208`)."""
     print(f"\n=== Sanity check: {model} ===")
     t0 = time.monotonic()
     st, _ = req_json(base_url, "POST", "/v1/models/load", {"model": model})
@@ -110,7 +189,10 @@ def check_model(base_url: str, model: str) -> bool:
         print(f"  FAIL load {model}: HTTP {st}")
         return False
     load_s = time.monotonic() - t0
+    _, caps = req_json(base_url, "GET", "/v1/capabilities")
+    has_vision = model in VISION_MODELS and bool(caps.get("llm", {}).get("vision", False))
     passed = 0
+    total = len(QUESTIONS)
     for q, needles in QUESTIONS:
         ans, met = ask_question(base_url, model, q)
         low = ans.lower()
@@ -119,9 +201,52 @@ def check_model(base_url: str, model: str) -> bool:
         if ok:
             passed += 1
         print(f"  [{status}] {q[:34]:34s} -> {ans!r:20s} (dec={met['decode_tps']:.1f} tok/s)")
+    if has_vision:
+        is_elastic = bool(caps.get("llm", {}).get("elastic_vram", False))
+        # On elastic models (Qwen4), grow MoE up to the live auto-limit (~400 MiB free)
+        # so the picture check exercises full-card VRAM borrowing (#208).
+        if is_elastic:
+            _ = req_json(base_url, "POST", "/v1/vram/budget", {"moe_vram_mib": 16120, "sync_hydrate": True})
+        total += 1
+        u_pre, _, _ = nvidia_sample()
+        ans, met = ask_vision_question(base_url, model, png_b64)
+        low = ans.lower()
+        ok = "red" in low and ("circle" in low or "dot" in low or "disc" in low or "disk" in low)
+        if ok:
+            passed += 1
+        print(f"  [{'PASS' if ok else 'FAIL'}] Vision 512x512 red circle ({u_pre} MiB) -> {ans!r:20s} (dec={met['decode_tps']:.1f} tok/s)")
+        if is_elastic:
+            # Also verify tall 864x1152 at full card AND real HTTP 507 vram_too_small when MoE is locked (#208).
+            _ = req_json(base_url, "POST", "/v1/vram/budget", {"moe_vram_mib": 16120, "sync_hydrate": True})
+            total += 1
+            u_tall, _, _ = nvidia_sample()
+            ans2, met2 = ask_vision_question(base_url, model, png_tall_b64)
+            low2 = ans2.lower()
+            ok2 = "red" in low2 and ("circle" in low2 or "dot" in low2 or "disc" in low2 or "disk" in low2)
+            if ok2:
+                passed += 1
+            print(f"  [{'PASS' if ok2 else 'FAIL'}] Vision 864x1152 red circle ({u_tall} MiB) -> {ans2!r:20s} (dec={met2['decode_tps']:.1f} tok/s)")
+
+            if model == "qwen4-35b-a3b":
+                total += 1
+                _ = req_json(base_url, "POST", "/v1/vram/budget", {"moe_vram_mib": 16120, "sync_hydrate": True})
+                _ = req_json(base_url, "POST", "/v1/vram/policy", {"moe_min_mib": 16640, "ceiling_mib": 22000})
+                st507, err507 = ask_vision_question_raw(base_url, model, make_red_circle_png_b64(1024, 1024))
+                _ = req_json(base_url, "POST", "/v1/vram/policy", {"moe_min_mib": 0, "ceiling_mib": 23098})
+                err_obj = err507.get("error", {}) if isinstance(err507, dict) else {}
+                ok507 = (
+                    st507 == 507
+                    and err_obj.get("code") == "vram_too_small"
+                    and isinstance(err_obj.get("need_mib"), int)
+                    and err_obj["need_mib"] > 0
+                    and isinstance(err_obj.get("available_mib"), int)
+                )
+                if ok507:
+                    passed += 1
+                print(f"  [{'PASS' if ok507 else 'FAIL'}] Vision locked-VRAM refusal -> HTTP {st507} {err_obj}")
     u, clk, temp = nvidia_sample()
-    print(f"  Result {model}: {passed}/{len(QUESTIONS)} right | load={load_s:.2f}s | GPU {u} MiB, {clk} MHz, {temp} C")
-    return passed == len(QUESTIONS)
+    print(f"  Result {model}: {passed}/{total} right | load={load_s:.2f}s | GPU {u} MiB, {clk} MHz, {temp} C")
+    return passed == total
 
 
 def run_cancel_followup_check(base_url: str, model: str) -> bool:
@@ -225,9 +350,11 @@ def main() -> int:
             proc = subprocess.Popen([args.binary, "--daemon", cfg_path], stdout=log_f, stderr=log_f)
             try:
                 wait_ready(base_url)
+                png_b64 = make_red_circle_png_b64(512, 512)
+                png_tall_b64 = make_red_circle_png_b64(864, 1152)
                 all_ok = True
                 for model in models:
-                    if not check_model(base_url, model):
+                    if not check_model(base_url, model, png_b64, png_tall_b64):
                         all_ok = False
                 if args.with_cancel_check and "nemochonk-nano-95b-a7b-g8i8-heretic" in models:
                     if not run_cancel_followup_check(base_url, "nemochonk-nano-95b-a7b-g8i8-heretic"):

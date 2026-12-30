@@ -736,7 +736,7 @@ pub const NemoChonkBackend = struct {
                     const est_bytes = nc_vision.estimateMissingVramBytes(self.base.gpa, &self.vision_cache, cs.raw_images);
                     if (est_bytes > 0) {
                         const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
-                        if (!lease.granted) break :blk .{ .err = error.OutOfMemory };
+                        if (!lease.granted) break :blk .{ .err = error.VramLimitExceeded };
                         vis_lease = lease;
                     }
                 }
@@ -937,7 +937,7 @@ pub const NemoChonkBackend = struct {
         var vis_lease: ?vram_arbiter.Lease = null;
         if (est_bytes > 0) {
             const lease = self.activeArbiter().acquire(.vision, est_bytes, self.base.nowMs());
-            if (!lease.granted) return error.OutOfMemory;
+            if (!lease.granted) return error.VramLimitExceeded;
             vis_lease = lease;
         }
         defer if (vis_lease) |l| self.activeArbiter().release(l, false, self.base.nowMs());
@@ -1107,7 +1107,8 @@ fn mapAdapterError(err: nemochonk.serve_adapter.Error) common.Error {
         error.ContextFull, error.ContextExceeded => error.ContextExceeded,
         error.EmptyPrompt => error.EmptyPrompt,
         error.ImageCountMismatch => error.ImageCountMismatch,
-        error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+        error.OutOfMemory => error.OutOfMemory,
+        error.VramLimitExceeded => error.VramLimitExceeded,
         else => error.CallbackFailed,
     };
 }
@@ -1116,6 +1117,7 @@ fn mapStreamError(err: anyerror) common.Error {
     if (cuda.toPoisonError(err)) |pe| return pe;
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.VramLimitExceeded => error.VramLimitExceeded,
         else => error.CallbackFailed,
     };
 }
@@ -1128,7 +1130,8 @@ fn mapSessionError(err: nemochonk.serve_adapter.Error) scheduler.Error {
         error.EmptyPrompt => error.EmptyPrompt,
         error.ImageCountMismatch => error.ImageCountMismatch,
         error.ContextFull, error.ContextExceeded => error.ContextExceeded,
-        error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+        error.OutOfMemory => error.OutOfMemory,
+        error.VramLimitExceeded => error.VramLimitExceeded,
         else => error.CallbackFailed,
     };
 }

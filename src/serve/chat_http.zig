@@ -443,6 +443,13 @@ pub fn handleChatCompletions(
                 return;
             }
             log.err("chat stream #{d} failed: {t}", .{ req_id, err });
+            if (err == error.VramLimitExceeded) {
+                transport.writeSseVramTooSmallAndEnd(bw, backend.lastVramShortage()) catch {
+                    req.head.keep_alive = false;
+                    return error.WriteFailed;
+                };
+                return;
+            }
             transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
@@ -478,6 +485,10 @@ pub fn handleChatCompletions(
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
+            if (err == error.VramLimitExceeded) {
+                try transport.respondVramTooSmall(req, backend.lastVramShortage());
+                return;
+            }
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
@@ -795,6 +806,13 @@ pub fn handleCompletions(
                 return;
             }
             log.err("completion stream #{d} failed: {t}", .{ req_id, err });
+            if (err == error.VramLimitExceeded) {
+                transport.writeSseVramTooSmallAndEnd(bw, backend.lastVramShortage()) catch {
+                    req.head.keep_alive = false;
+                    return error.WriteFailed;
+                };
+                return;
+            }
             transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
@@ -829,6 +847,10 @@ pub fn handleCompletions(
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
+            if (err == error.VramLimitExceeded) {
+                try transport.respondVramTooSmall(req, backend.lastVramShortage());
+                return;
+            }
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 else => "generation failed",

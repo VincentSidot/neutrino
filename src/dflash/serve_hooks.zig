@@ -229,11 +229,24 @@ pub const ThinkingBudgetState = struct {
     budget: ?u32 = null,
     think_open_id: u32 = 34,
     think_close_id: u32 = 35,
+    /// Optional secondary token that ends thinking immediately (e.g. Tekken `[TOOL_CALLS]`, `#211`).
+    alt_close_id: ?u32 = null,
     emitted: u32 = 0,
     in_thinking: bool = false,
 
     /// Initializes thinking state by inspecting whether the prompt tail ends inside `think_open_id`.
     pub fn init(budget: ?u32, prompt_ids: []const u32, think_open_id: u32, think_close_id: u32) ThinkingBudgetState {
+        return initWithAltClose(budget, prompt_ids, think_open_id, think_close_id, null);
+    }
+
+    /// Initializes thinking state with an optional secondary closing token (`alt_close_id`, `#211`).
+    pub fn initWithAltClose(
+        budget: ?u32,
+        prompt_ids: []const u32,
+        think_open_id: u32,
+        think_close_id: u32,
+        alt_close_id: ?u32,
+    ) ThinkingBudgetState {
         const eff_budget: ?u32 = if (budget) |b| (if (b > 0) b else null) else null;
         var in_think = false;
         const scan = @min(prompt_ids.len, 4);
@@ -242,7 +255,7 @@ pub const ThinkingBudgetState = struct {
         while (i > stop_at) {
             i -= 1;
             const tid = prompt_ids[i];
-            if (tid == think_close_id) {
+            if (tid == think_close_id or (alt_close_id != null and tid == alt_close_id.?)) {
                 in_think = false;
                 break;
             }
@@ -255,6 +268,7 @@ pub const ThinkingBudgetState = struct {
             .budget = eff_budget,
             .think_open_id = think_open_id,
             .think_close_id = think_close_id,
+            .alt_close_id = alt_close_id,
             .in_thinking = in_think,
         };
     }
@@ -280,7 +294,7 @@ pub const ThinkingBudgetState = struct {
             self.in_thinking = true;
             return;
         }
-        if (tid == self.think_close_id) {
+        if (tid == self.think_close_id or (self.alt_close_id != null and tid == self.alt_close_id.?)) {
             self.in_thinking = false;
             return;
         }
@@ -427,6 +441,15 @@ test "ThinkingBudgetState enforces soft close at exact budget and caps drafts (#
     try std.testing.expect(tb.shouldForceClose());
     tb.onToken(35);
     try std.testing.expect(!tb.in_thinking);
+
+    // #211: secondary closing token (`[TOOL_CALLS]` = 9) exits thinking even without `[/THINK]`.
+    var tb2 = ThinkingBudgetState.initWithAltClose(10, &.{ 1, 34, 100 }, 34, 35, 9);
+    try std.testing.expect(tb2.in_thinking);
+    tb2.onToken(9);
+    try std.testing.expect(!tb2.in_thinking);
+    // Prompt tail with `[THINK] ... [TOOL_CALLS]` starts outside thinking.
+    const tb3 = ThinkingBudgetState.initWithAltClose(10, &.{ 34, 100, 9 }, 34, 35, 9);
+    try std.testing.expect(!tb3.in_thinking);
 }
 
 test "EntropyAccumulator tracks first, mean, and max ignoring non-finite values (#162)" {

@@ -185,7 +185,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    multi-threaded SIMD loader `#127` cutting startup from `7.60 s` to **`1.04 s`
    warm / `1.14 s` @ `1M` SealKV**), served live via `neutrino-serve --nemochonk-dir <dir>`
    (OpenAI `/v1/chat/completions` SSE + `image_url`, `[THINK]` `reasoning_content`,
-   native Tekken v15 parallel `tool_calls` with shared conversation-unique 9-char alphanumeric IDs
+   native Tekken v15 parallel `tool_calls` with v13+/v15 wire format (`[TOOL_CALLS]name[ARGS]{...}` / `[TOOL_RESULTS]text[/TOOL_RESULTS]` without `[CALL_ID]`/`[TOOL_CONTENT]` gated by `config.version`, call-ordered tool results, `[TOOL_CALLS]` ending thinking in `ThinkingBudgetState` + `TekkenToolMask`, v13+ `[ARGS]`-only name close + `{` start guard, `NCKVSCH4` L3 schema bump, `#211`: verified live on RTX 3090 `1935 MHz` `66.3 °C` `nemochonk-nano-95b-a7b-g8i8`, 40 past calls -> 10 answers `T=1.0`, **`17/17` valid, `0` broken calls**, `121.6 tok/s` silent) and shared conversation-unique 9-char alphanumeric API IDs
    (`[0-9A-Za-z]{9}`, `src/tokenizer/tool_call_id.zig`, `#195`: shared across Qwen4/NemoChonk/Glimmer
    + `chat_http.zig` history deduplication keeping unique model-emitted IDs and replacing collisions
    while preserving exact prefix cache hits across 3+ tool turns on all 3 model families),

@@ -109,6 +109,8 @@ pub const GenerateRequest = struct {
     think_open_id: u32 = 34,
     /// Tekken v15 `[/THINK]` closing control token ID (`35`).
     think_close_id: u32 = 35,
+    /// Tekken v15 `[TOOL_CALLS]` control token ID (`9`, also ends thinking if emitted before `[/THINK]`, `#211`).
+    tool_calls_id: ?u32 = 9,
     /// When `true`, forces step-0 host logit entropy read even for greedy requests (`#130`).
     include_entropy: bool = false,
     /// Optional prefix cache namespace hash for `/v1/cache/*` (`#129`).
@@ -870,11 +872,12 @@ pub const ServeAdapter = struct {
             probe_logits3 = pl;
         }
 
-        var thinking = ThinkingBudgetState.init(
+        var thinking = ThinkingBudgetState.initWithAltClose(
             req.thinking_budget_tokens,
             prompt_ids,
             req.think_open_id,
             req.think_close_id,
+            req.tool_calls_id,
         );
         var ent_acc: EntropyAccumulator = .{};
 

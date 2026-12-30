@@ -176,6 +176,7 @@ pub const DecodePolicy = struct {
                     .think_open_id = tok.think_open_id,
                     .think_close_id = tok.think_close_id,
                     .eos_id = tok.eos_id,
+                    .allow_call_id = !tok.usesV13ToolFormat(),
                 },
                 opts.reasoning_effort != .off,
             ) },
@@ -494,12 +495,15 @@ test "DecodePolicy keeps fast GPU Top-K active in Tekken auto mode until [TOOL_C
     try std.testing.expect(pol.blocksSpeculation(false));
     try std.testing.expect(pol.sampleTopK(&ids, &vals, 1, empty_vocab, false) == null);
 
-    // Committing "eval" + [ARGS] (32) returns to normal fast path.
+    // Committing "eval" + [ARGS] (32) enforces `{` on the first arg token, then returns to normal fast path (#211).
     pol.onCommitted(100, "eval", false);
     pol.onCommitted(32, "[ARGS]", false);
+    try std.testing.expect(pol.needsHostLogits(false));
+    try std.testing.expect(pol.blocksSpeculation(false));
+    pol.onCommitted(101, "{", false);
     try std.testing.expect(!pol.needsHostLogits(false));
     try std.testing.expect(!pol.blocksSpeculation(false));
-    try std.testing.expect(pol.sampleTopK(&ids, &vals, 3, empty_vocab, false) != null);
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 4, empty_vocab, false) != null);
 }
 
 test "DecodePolicy keeps speculation active under JSON schema and matches full-vocab Top-K bit-for-bit (#197)" {

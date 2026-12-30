@@ -559,6 +559,7 @@ pub const NemoChonkBackend = struct {
             .thinking_budget_tokens = req.opts.thinking_budget_tokens,
             .think_open_id = self.tok.think_open_id,
             .think_close_id = self.tok.think_close_id,
+            .tool_calls_id = self.tok.tool_calls_id,
             .include_entropy = req.opts.include_entropy,
             .cache_namespace_hash = req.opts.cache_namespace_hash,
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,

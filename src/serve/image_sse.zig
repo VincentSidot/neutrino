@@ -21,7 +21,20 @@ const cancel_registry = @import("cancel_registry.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Streaming observer bridging `image_gen.StepObserver` callbacks onto an HTTP SSE writer (`#170`).
+/// Minimum interval (ms) between intermediate `type: "stage"` progress events within one part (`#209`).
+pub const stage_progress_throttle_ms: i64 = 100;
+
+const StageProgressKey = struct {
+    stage: image_gen.Stage,
+    part: image_gen.Part,
+    image: ?u32,
+
+    fn eql(a: StageProgressKey, b: StageProgressKey) bool {
+        return a.stage == b.stage and a.part == b.part and a.image == b.image;
+    }
+};
+
+/// Streaming observer bridging `image_gen.StepObserver` callbacks onto an HTTP SSE writer (`#170`, `#209`).
 pub const SseObserver = struct {
     gpa: Allocator,
     io: std.Io,
@@ -32,6 +45,10 @@ pub const SseObserver = struct {
     preview_family: ?image_gen.preview.Family = null,
     dropper: image_gen.preview.FrameDropper = .{},
     last_tick_ms: i64,
+    last_stage_prog_ms: i64 = 0,
+    last_stage_key: ?StageProgressKey = null,
+    last_stage_done: u32 = 0,
+    clock_override_ms: ?*const i64 = null,
     images_emitted: u32 = 0,
     write_failed: bool = false,
     oom: bool = false,
@@ -68,6 +85,7 @@ pub const SseObserver = struct {
             .ctx = self,
             .onStepFn = onStepTrampoline,
             .onStageFn = onStageTrampoline,
+            .onStageProgressFn = onStageProgressTrampoline,
             .onImageFn = onImageTrampoline,
         };
     }
@@ -101,13 +119,83 @@ pub const SseObserver = struct {
     fn onStageTrampoline(raw: *anyopaque, stage: image_gen.Stage) void {
         const self: *SseObserver = @ptrCast(@alignCast(raw));
         if (self.write_failed or self.oom) return;
-        self.last_tick_ms = monotonicMs(self.io);
+        self.last_tick_ms = self.nowMs();
+        self.last_stage_key = null;
         self.scratch.clearRetainingCapacity();
         self.scratch.print(
             self.gpa,
             "data: {{\"type\":\"stage\",\"stage\":\"{s}\"}}\n\n",
             .{stage.asStr()},
         ) catch {
+            self.oom = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        };
+        self.flushScratch();
+    }
+
+    fn nowMs(self: *const SseObserver) i64 {
+        if (self.clock_override_ms) |ptr| return ptr.*;
+        return monotonicMs(self.io);
+    }
+
+    fn onStageProgressTrampoline(raw: *anyopaque, prog: image_gen.StageProgress) void {
+        const self: *SseObserver = @ptrCast(@alignCast(raw));
+        if (self.write_failed or self.oom) return;
+        const now_ms = self.nowMs();
+        const key: StageProgressKey = .{ .stage = prog.stage, .part = prog.part, .image = prog.image };
+        const same_key = if (self.last_stage_key) |prev| prev.eql(key) else false;
+        const done = @min(prog.done, prog.total);
+        const is_retry_reset = same_key and done == 0 and self.last_stage_done > 0;
+        const is_start = (!same_key) or is_retry_reset;
+        const is_final = done == prog.total;
+
+        if (!prog.cached and !is_start) {
+            // Within the same part: suppress duplicate terminal or non-monotonic updates, and throttle intermediates to 100 ms.
+            if (done <= self.last_stage_done) return;
+            if (!is_final and now_ms - self.last_stage_prog_ms < stage_progress_throttle_ms) return;
+        }
+
+        self.last_tick_ms = now_ms;
+        self.last_stage_prog_ms = now_ms;
+        self.last_stage_key = key;
+        self.last_stage_done = done;
+
+        self.scratch.clearRetainingCapacity();
+        self.scratch.print(
+            self.gpa,
+            "data: {{\"type\":\"stage\",\"stage\":\"{s}\",\"part\":\"{s}\"",
+            .{ prog.stage.asStr(), prog.part.asStr() },
+        ) catch {
+            self.oom = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        };
+        if (prog.image) |img_idx| {
+            const imgs = prog.images orelse 1;
+            self.scratch.print(self.gpa, ",\"image\":{d},\"images\":{d}", .{ img_idx, imgs }) catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+        }
+        self.scratch.print(
+            self.gpa,
+            ",\"done\":{d},\"total\":{d},\"unit\":\"{s}\"",
+            .{ done, prog.total, prog.unit.asStr() },
+        ) catch {
+            self.oom = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        };
+        if (prog.cached) {
+            self.scratch.appendSlice(self.gpa, ",\"cached\":true") catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+        }
+        self.scratch.appendSlice(self.gpa, "}\n\n") catch {
             self.oom = true;
             self.cancel_flag.store(true, .release);
             return;
@@ -615,4 +703,67 @@ test "image_sse embeds live preview PNG in step events when preview=linear/auto 
     const out = buf[0..w.end];
     try std.testing.expect(std.mem.find(u8, out, "\"preview\":{\"mime\":\"image/png\",\"w\":4,\"h\":4,\"b64\":\"iVBORw0KGgo") != null);
     try std.testing.expect(std.mem.find(u8, out, "\"type\":\"done\"") != null);
+}
+
+test "image_sse stage progress enforces 100ms throttle, retry reset, cached text, and decode batch fields (#209)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var flag = std.atomic.Value(bool).init(false);
+    var buf: [16384]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var now_ms: i64 = 1000;
+    var obs = SseObserver.init(gpa, io, .{ .raw_writer = &w }, &flag, .none, null);
+    defer obs.deinit();
+    obs.clock_override_ms = &now_ms;
+    const step_obs = obs.asStepObserver();
+
+    // 1. encode/vae: opening done=0, duplicate 0 suppressed, 50ms dropped, 100ms emitted, final done=total always emitted even at +10ms.
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 0, .total = 4, .unit = .tiles });
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 0, .total = 4, .unit = .tiles }); // dup 0 dropped
+    now_ms += 50;
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 1, .total = 4, .unit = .tiles }); // <100ms dropped
+    now_ms += 50;
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 2, .total = 4, .unit = .tiles }); // ==100ms emitted
+    now_ms += 10;
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 4, .total = 4, .unit = .tiles }); // final always emitted
+
+    // 2. encode/text cache hit: single event with done == total and cached:true.
+    step_obs.emitStageProgress(.{ .stage = .encode, .part = .text, .done = 36, .total = 36, .unit = .layers, .cached = true });
+
+    // 3. denoise/weights retry: progress to 2048 -> retry restarts at done:0 -> completes at 7300.
+    now_ms += 200;
+    step_obs.emitStageProgress(.{ .stage = .denoise, .part = .weights, .done = 0, .total = 7300, .unit = .mib });
+    now_ms += 120;
+    step_obs.emitStageProgress(.{ .stage = .denoise, .part = .weights, .done = 2048, .total = 7300, .unit = .mib });
+    now_ms += 20;
+    step_obs.emitStageProgress(.{ .stage = .denoise, .part = .weights, .done = 0, .total = 7300, .unit = .mib }); // retry reset!
+    now_ms += 10;
+    step_obs.emitStageProgress(.{ .stage = .denoise, .part = .weights, .done = 7300, .total = 7300, .unit = .mib });
+
+    // 4. decode/vae batch of 4: image 0..3 with images:4.
+    for (0..4) |im| {
+        step_obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .image = @intCast(im), .images = 4, .done = 0, .total = 12, .unit = .tiles });
+        now_ms += 100;
+        step_obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .image = @intCast(im), .images = 4, .done = 3, .total = 12, .unit = .tiles });
+        now_ms += 5;
+        step_obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .image = @intCast(im), .images = 4, .done = 12, .total = 12, .unit = .tiles });
+    }
+
+    const out = buf[0..w.end];
+    // Verify exact wire format & throttling rules:
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"encode\",\"part\":\"vae\",\"done\":0,\"total\":4,\"unit\":\"tiles\"}\n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"part\":\"vae\",\"done\":1,\"total\":4") == null); // throttled!
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"encode\",\"part\":\"vae\",\"done\":2,\"total\":4,\"unit\":\"tiles\"}\n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"encode\",\"part\":\"vae\",\"done\":4,\"total\":4,\"unit\":\"tiles\"}\n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"encode\",\"part\":\"text\",\"done\":36,\"total\":36,\"unit\":\"layers\",\"cached\":true}\n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"denoise\",\"part\":\"weights\",\"done\":2048,\"total\":7300,\"unit\":\"MiB\"}\n\n") != null);
+    // Retry emitted a second done:0 after done:2048:
+    const p_2048 = std.mem.find(u8, out, "\"done\":2048,\"total\":7300").?;
+    const p_reset = std.mem.findPos(u8, out, p_2048, "\"done\":0,\"total\":7300");
+    try std.testing.expect(p_reset != null);
+    try std.testing.expect(std.mem.findPos(u8, out, p_reset.?, "\"done\":7300,\"total\":7300") != null);
+    // Batch of 4 decode events:
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"decode\",\"part\":\"vae\",\"image\":0,\"images\":4,\"done\":3,\"total\":12,\"unit\":\"tiles\"}\n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "data: {\"type\":\"stage\",\"stage\":\"decode\",\"part\":\"vae\",\"image\":3,\"images\":4,\"done\":12,\"total\":12,\"unit\":\"tiles\"}\n\n") != null);
 }

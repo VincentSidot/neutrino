@@ -20,6 +20,7 @@ pub const CropPreviewObserver = struct {
             .ctx = self,
             .onStepFn = onStep,
             .onStageFn = onStage,
+            .onStageProgressFn = onStageProgress,
             .onImageFn = onImage,
         };
     }
@@ -34,6 +35,11 @@ pub const CropPreviewObserver = struct {
     fn onStage(raw: *anyopaque, stage: events.Stage) void {
         const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
         self.inner.emitStage(stage);
+    }
+
+    fn onStageProgress(raw: *anyopaque, prog: events.StageProgress) void {
+        const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
+        self.inner.emitStageProgress(prog);
     }
 
     fn onImage(raw: *anyopaque, ev: events.ImageEvent) void {
@@ -495,6 +501,87 @@ pub fn computeRefDimensions(src_w: u32, src_h: u32, n_refs: usize, ref_resolutio
     return .{ .w = w, .h = h, .needs_resize = false };
 }
 
+/// Pre-computed fixed work plan for `encode/vae` across all reference images,
+/// optional global region ref, and optional img2img base latent (`#209`).
+pub const EncodeVaeWorkPlan = struct {
+    unit: events.Unit,
+    total: u32,
+    offset: u32 = 0,
+    observer: ?events.StepObserver,
+    cancel_flag: ?*const std.atomic.Value(bool),
+
+    /// Computes a fixed `(unit, total)` from `src_dims` before entering the ref encode loop.
+    pub fn fromRefs(
+        src_dims: []const vision.image.ImageDimensions,
+        n_refs_total: usize,
+        work_w: u32,
+        work_h: u32,
+        ref_resolution: u32,
+        denoise: f32,
+        has_region: bool,
+        cropped: bool,
+        use_global_ref: bool,
+        countTilesFn: *const fn (h_img: u32, w_img: u32) u32,
+        observer: ?events.StepObserver,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) EncodeVaeWorkPlan {
+        var n_calls: u32 = 0;
+        var sum_tiles: u32 = 0;
+        for (src_dims, 0..) |d, ri| {
+            if (ri == 0 and has_region and cropped) {
+                n_calls += 1;
+                sum_tiles += @max(@as(u32, 1), countTilesFn(work_h, work_w));
+                if (use_global_ref) {
+                    const gd = computeRefDimensions(d.width, d.height, 5, 512);
+                    n_calls += 1;
+                    sum_tiles += @max(@as(u32, 1), countTilesFn(gd.h, gd.w));
+                }
+                continue;
+            }
+            const rdims = if (ri == 0 and has_region)
+                RefDims{ .w = work_w, .h = work_h, .needs_resize = false }
+            else
+                computeEditRefDimensions(ri, d.width, d.height, work_w, work_h, n_refs_total, ref_resolution, !has_region);
+            n_calls += 1;
+            sum_tiles += @max(@as(u32, 1), countTilesFn(rdims.h, rdims.w));
+            if (ri == 0 and (denoise < 1.0 or has_region) and (rdims.h / 16 != work_h / 16 or rdims.w / 16 != work_w / 16)) {
+                n_calls += 1;
+                sum_tiles += @max(@as(u32, 1), countTilesFn(work_h, work_w));
+            }
+        }
+        const single_block = (n_calls == 1 and sum_tiles == 1);
+        return .{
+            .unit = if (single_block) .blocks else .tiles,
+            .total = if (single_block) 6 else @max(@as(u32, 1), sum_tiles),
+            .observer = observer,
+            .cancel_flag = cancel_flag,
+        };
+    }
+
+    /// Resets progress to `done: 0` and emits the opening `encode/vae` event (also used on retry).
+    pub fn emitStart(self: *EncodeVaeWorkPlan) void {
+        self.offset = 0;
+        if (self.observer) |obs| {
+            obs.emitStageProgress(.{ .stage = .encode, .part = .vae, .done = 0, .total = self.total, .unit = self.unit });
+        }
+    }
+
+    /// Returns a `VaeProgressRange` for one `vae.encodeWithProgress` call of `n_tiles` tiles and advances `offset`.
+    pub fn nextRange(self: *EncodeVaeWorkPlan, n_tiles: u32) events.VaeProgressRange {
+        const cur_off = self.offset;
+        const step: u32 = if (self.unit == .blocks) 6 else @max(@as(u32, 1), n_tiles);
+        self.offset = @min(self.total, self.offset + step);
+        return .{
+            .observer = self.observer,
+            .cancel_flag = self.cancel_flag,
+            .stage = .encode,
+            .unit = self.unit,
+            .offset = cur_off,
+            .total = self.total,
+        };
+    }
+};
+
 /// Tokenizes an Ideogram 4.6 prompt using the ChatML template (anti-injection: user body `allow_special = false`).
 pub fn tokenizeIdeogram4Prompt(gpa: Allocator, tok: *const tokenizer.Tokenizer, prompt: []const u8) tokenizer.Error![]u32 {
     var ids: std.ArrayList(u32) = .empty;
@@ -633,4 +720,42 @@ pub fn normalizeQwenLatentInPlace(z: []f32, h_lat: u32, w_lat: u32) void {
             z[base + c] = (z[base + c] - vae_mod.latents_mean[c]) / vae_mod.latents_std[c];
         }
     }
+}
+
+test "EncodeVaeWorkPlan chooses blocks for single 1-tile ref and fixed tile totals for multi-tile/multi-ref (#209)" {
+    const count_fn = struct {
+        fn bands(h: u32, w: u32) u32 {
+            return if (h <= 512 and w <= 512) 1 else 2;
+        }
+    }.bands;
+
+    // Single 512x512 ref -> 1 single-tile call -> blocks (total = 6).
+    const dims1 = [_]vision.image.ImageDimensions{.{ .width = 512, .height = 512 }};
+    var p1 = EncodeVaeWorkPlan.fromRefs(&dims1, 1, 512, 512, 0, 1.0, false, false, false, count_fn, null, null);
+    try std.testing.expectEqual(events.Unit.blocks, p1.unit);
+    try std.testing.expectEqual(@as(u32, 6), p1.total);
+    const r1 = p1.nextRange(1);
+    try std.testing.expectEqual(@as(u32, 0), r1.offset);
+    try std.testing.expectEqual(@as(u32, 6), p1.offset);
+
+    // Single 1024x1024 ref -> 2 bands -> tiles (total = 2).
+    const dims2 = [_]vision.image.ImageDimensions{.{ .width = 1024, .height = 1024 }};
+    const p2 = EncodeVaeWorkPlan.fromRefs(&dims2, 1, 1024, 1024, 0, 1.0, false, false, false, count_fn, null, null);
+    try std.testing.expectEqual(events.Unit.tiles, p2.unit);
+    try std.testing.expectEqual(@as(u32, 2), p2.total);
+
+    // Two 512x512 refs -> 2 calls of 1 band each -> tiles (total = 2), monotonic offsets, retry resets offset to 0.
+    const dims3 = [_]vision.image.ImageDimensions{
+        .{ .width = 512, .height = 512 },
+        .{ .width = 512, .height = 512 },
+    };
+    var p3 = EncodeVaeWorkPlan.fromRefs(&dims3, 2, 512, 512, 512, 1.0, false, false, false, count_fn, null, null);
+    try std.testing.expectEqual(events.Unit.tiles, p3.unit);
+    try std.testing.expectEqual(@as(u32, 2), p3.total);
+    const ra = p3.nextRange(1);
+    const rb = p3.nextRange(1);
+    try std.testing.expectEqual(@as(u32, 0), ra.offset);
+    try std.testing.expectEqual(@as(u32, 1), rb.offset);
+    p3.emitStart(); // retry resets offset to 0!
+    try std.testing.expectEqual(@as(u32, 0), p3.offset);
 }

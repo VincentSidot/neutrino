@@ -305,27 +305,16 @@ pub const Ideogram46Dit = struct {
         self.* = undefined;
     }
 
-    /// Project 13-layer `Qwen3-VL` features (`[n_tokens, 53248]`) -> `[l_text, 4608]` ephemerally
-    /// (frees the 490 MiB `llm_cond_proj.weight` immediately before loading the 34-layer DiT!).
-    pub fn projectTextCond(
-        self: *const Ideogram46Dit,
-        gpa: Allocator,
-        io: std.Io,
-        fns: *const KernelFns,
-        llm_features: []const f32,
-        n_tokens: u32,
-        drop_assistant: bool,
-        stream: ?cuda.Stream,
-    ) Error![]f32 {
-        const l_text: u32 = if (drop_assistant and n_tokens > assistant_prompt_tokens)
-            n_tokens - assistant_prompt_tokens
-        else
-            n_tokens;
-        if (l_text == 0 or llm_features.len < @as(usize, l_text) * llm_features_dim) return error.InvalidDitShape;
+    /// Project 13-layer `Qwen3-VL` features (`[n_tokens, 53248]`) -> `[l_text, 4608]` ephemerally.
+    pub fn projectTextCond(self: *const Ideogram46Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, llm_features: []const f32, n_tokens: u32, drop_assistant: bool, stream: ?cuda.Stream) Error![]f32 {
+        return self.projectTextCondWithProgress(gpa, io, fns, llm_features, n_tokens, drop_assistant, stream, null, null);
+    }
 
+    fn projectTextCondWithProgress(self: *const Ideogram46Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, llm_features: []const f32, n_tokens: u32, drop_assistant: bool, stream: ?cuda.Stream, on_bytes: ?cuda.transfer.ByteProgressHook, cancel_flag: ?*const std.atomic.Value(bool)) Error![]f32 {
+        const l_text: u32 = if (drop_assistant and n_tokens > assistant_prompt_tokens) n_tokens - assistant_prompt_tokens else n_tokens;
+        if (l_text == 0 or llm_features.len < @as(usize, l_text) * llm_features_dim) return error.InvalidDitShape;
         const norm_ti = try self.sf.get("llm_cond_norm.weight");
         const proj_ti = try self.sf.get("llm_cond_proj.weight");
-
         const off_norm: u64 = 0;
         const off_proj: u64 = alignUp(off_norm + norm_ti.byte_len, 256);
         const off_bias: u64 = alignUp(off_proj + proj_ti.byte_len, 256);
@@ -341,7 +330,11 @@ pub const Ideogram46Dit = struct {
             .{ .file_off = self.sf.data_offset + norm_ti.offset, .dev_off = off_norm, .n_bytes = norm_ti.byte_len },
             .{ .file_off = self.sf.data_offset + proj_ti.offset, .dev_off = off_proj, .n_bytes = proj_ti.byte_len },
         };
-        try cuda.transfer.uploadFileSpans(io, self.sf.path, &ops, arena, cuda.transfer.default_stage_bytes);
+        cuda.transfer.uploadFileSpansWithProgressCancel(io, self.sf.path, &ops, arena, cuda.transfer.default_stage_bytes, on_bytes, cancel_flag) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.OpenFailed, error.ReadFailed => error.ReadFailed,
+            else => |e| e,
+        };
         try cuda.memory.copyHtoD(arena + off_bias, std.mem.sliceAsBytes(&self.bias_text));
         try cuda.memory.copyHtoD(arena + off_in, std.mem.sliceAsBytes(llm_features[0 .. @as(usize, l_text) * llm_features_dim]));
 
@@ -449,8 +442,12 @@ pub const Ideogram46Dit = struct {
         }
 
         // 1. Project 13-layer LLM text features once & free 490 MiB `llm_cond_proj` before loading 34L backbone!
-        const text_emb = try self.projectTextCond(gpa, io, fns, llm_features, n_tokens, refs.len > 0, stream);
+        const proj_bytes: u64 = (try self.sf.get("llm_cond_norm.weight")).byte_len + (try self.sf.get("llm_cond_proj.weight")).byte_len;
+        var wprog = events.ByteWeightsProgress.init(opts.observer, proj_bytes + self.layout.total_bytes);
+        wprog.emitStart();
+        const text_emb = try self.projectTextCondWithProgress(gpa, io, fns, llm_features, n_tokens, refs.len > 0, stream, wprog.asHook(), opts.cancel_flag);
         defer gpa.free(text_emb);
+        wprog.offset_bytes = proj_bytes;
         const l_text: u32 = @intCast(text_emb.len / emb_dim);
 
         const full_sigmas = try computeSigmas(gpa, opts.steps, w_lat * 16, h_lat * 16, opts.mu, opts.std_dev, opts.alpha);
@@ -460,8 +457,9 @@ pub const Ideogram46Dit = struct {
         const active_steps: u32 = @intCast(sigmas.len - 1);
         if (opts.out_active_steps) |out_s| out_s.* = active_steps;
 
-        var sess = try self.loadSessionWithLoras(gpa, io, fns, opts.loras);
+        var sess = try self.loadSessionWithLorasAndProgress(gpa, io, fns, opts.loras, wprog.asHook(), opts.cancel_flag);
         defer sess.deinit();
+        wprog.emitDone();
 
         // Prepare reusable per-batch buffers on GPU (ref tokens, MRoPE table, scratch arena) ONCE.
         var run = try RunState.init(gpa, self, &sess, h_lat, w_lat, text_emb, l_text, refs, stream);
@@ -610,34 +608,34 @@ pub const Ideogram46Dit = struct {
 
     /// Stream the 34-layer `int8_convrot` backbone (`~8.44 GiB`) into ephemeral VRAM.
     pub fn loadSession(self: *const Ideogram46Dit, io: std.Io, fns: *const KernelFns) Error!Session {
-        const w_bytes = alignUp(self.layout.total_bytes, 256);
-        // Reserve ~700 MiB headroom for activations/scratch under the ceiling.
-        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes + 700 * 1024 * 1024);
+        return self.loadSessionWithProgress(io, fns, null, null);
+    }
 
+    fn loadSessionWithProgress(self: *const Ideogram46Dit, io: std.Io, fns: *const KernelFns, on_bytes: ?cuda.transfer.ByteProgressHook, cancel_flag: ?*const std.atomic.Value(bool)) Error!Session {
+        const w_bytes = alignUp(self.layout.total_bytes, 256);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes + 700 * 1024 * 1024);
         const w_dev = try cuda.memory.alloc(w_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| log.warn("ideogram46 w_dev free failed: {t}", .{err});
-        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
-
-        return .{
-            .fns = fns,
-            .layout = self.layout,
-            .w_dev = w_dev,
+        cuda.transfer.uploadFileSpansWithProgressCancel(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes, on_bytes, cancel_flag) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.OpenFailed, error.ReadFailed => error.ReadFailed,
+            else => |e| e,
         };
+        return .{ .fns = fns, .layout = self.layout, .w_dev = w_dev };
     }
 
     /// Stream the 34-layer backbone plus up to `lora.max_loras` canonically sorted LoRA / LoKr adapters (`#186`).
-    pub fn loadSessionWithLoras(
-        self: *const Ideogram46Dit,
-        gpa: Allocator,
-        io: std.Io,
-        fns: *const KernelFns,
-        lora_specs: []const lora_mod.Spec,
-    ) Error!Session {
-        var sess = try self.loadSession(io, fns);
+    pub fn loadSessionWithLoras(self: *const Ideogram46Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, lora_specs: []const lora_mod.Spec) Error!Session {
+        return self.loadSessionWithLorasAndProgress(gpa, io, fns, lora_specs, null, null);
+    }
+
+    fn loadSessionWithLorasAndProgress(self: *const Ideogram46Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, lora_specs: []const lora_mod.Spec, on_bytes: ?cuda.transfer.ByteProgressHook, cancel_flag: ?*const std.atomic.Value(bool)) Error!Session {
+        var sess = try self.loadSessionWithProgress(io, fns, on_bytes, cancel_flag);
         errdefer sess.deinit();
         var sorted_buf: [lora_mod.max_loras]lora_mod.Spec = undefined;
         const active = try lora_mod.canonicalizeSpecs(lora_specs, &sorted_buf);
         for (active) |spec| {
+            try events.checkCancel(cancel_flag);
             sess.loras[sess.loras_len] = try lora_mod.DeviceLora.loadFor(gpa, io, .ideogram46, spec.path, spec.strength, self.vram_ceiling_bytes);
             sess.loras_len += 1;
         }

@@ -62,6 +62,12 @@ pub const schedule = @import("schedule.zig");
 pub const vram_plan = @import("vram_plan.zig");
 /// See `events.Stage`.
 pub const Stage = events.Stage;
+/// See `events.Part`.
+pub const Part = events.Part;
+/// See `events.Unit`.
+pub const Unit = events.Unit;
+/// See `events.StageProgress`.
+pub const StageProgress = events.StageProgress;
 /// See `events.StepEvent`.
 pub const StepEvent = events.StepEvent;
 /// See `events.StepObserver`.

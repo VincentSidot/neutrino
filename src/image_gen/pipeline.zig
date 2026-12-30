@@ -584,6 +584,7 @@ pub const QwenImage21Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
+            var vae_plan = helpers.EncodeVaeWorkPlan.fromRefs(src_dims.items[0..src_dims.len], req.ref_images.len, work_w, work_h, req.ref_resolution, req.denoise, req.region != null, crop_plan.cropped, use_global_ref, vae_mod.QwenImage21Vae.countEncodeBands, req.observer, req.cancel_flag);
             var enc_attempt: u32 = 0;
             while (true) : (enc_attempt += 1) {
                 const enc_need = est_enc_preflight + @as(u64, enc_attempt) * vram_plan.stage_retry_extra_bytes;
@@ -596,7 +597,7 @@ pub const QwenImage21Pipeline = struct {
                     return err;
                 };
                 defer self.releaseVram();
-                if (req.observer) |obs| obs.emitStage(.encode);
+                vae_plan.emitStart();
                 for (ref_bufs.items) |b| gpa.free(b);
                 ref_bufs.clearRetainingCapacity();
                 ref_latents.clearRetainingCapacity();
@@ -631,7 +632,7 @@ pub const QwenImage21Pipeline = struct {
                                 const crop_img: vision.image.RgbImage = .{ .width = work_w, .height = work_h, .pixels = crop_u8 };
                                 const rgba_crop = try rgbToRgbaF32Crop(gpa, crop_img, work_w, work_h);
                                 defer gpa.free(rgba_crop);
-                                const z_crop = try self.vae.encode(gpa, io, &self.fns, rgba_crop, work_h, work_w, null);
+                                const z_crop = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgba_crop, work_h, work_w, null, vae_plan.nextRange(vae_mod.QwenImage21Vae.countEncodeBands(work_h, work_w)));
                                 errdefer gpa.free(z_crop);
                                 normalizeQwenLatentInPlace(z_crop, h_lat, w_lat);
                                 try ref_bufs.append(gpa, z_crop);
@@ -641,7 +642,7 @@ pub const QwenImage21Pipeline = struct {
                                     const gd = computeRefDimensions(rgb.width, rgb.height, 5, 512);
                                     const rgba_g = try rgbToRgbaF32Resize(gpa, rgb, gd.w, gd.h);
                                     defer gpa.free(rgba_g);
-                                    const z_g = try self.vae.encode(gpa, io, &self.fns, rgba_g, gd.h, gd.w, null);
+                                    const z_g = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgba_g, gd.h, gd.w, null, vae_plan.nextRange(vae_mod.QwenImage21Vae.countEncodeBands(gd.h, gd.w)));
                                     errdefer gpa.free(z_g);
                                     normalizeQwenLatentInPlace(z_g, gd.h / 16, gd.w / 16);
                                     try ref_bufs.append(gpa, z_g);
@@ -662,7 +663,7 @@ pub const QwenImage21Pipeline = struct {
                             try rgbToRgbaF32Crop(gpa, rgb, rw, rh);
                         defer gpa.free(rgba_in);
 
-                        const z = try self.vae.encode(gpa, io, &self.fns, rgba_in, rh, rw, null);
+                        const z = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgba_in, rh, rw, null, vae_plan.nextRange(vae_mod.QwenImage21Vae.countEncodeBands(rh, rw)));
                         errdefer gpa.free(z);
                         normalizeQwenLatentInPlace(z, rh / 16, rw / 16);
                         try ref_bufs.append(gpa, z);
@@ -674,7 +675,7 @@ pub const QwenImage21Pipeline = struct {
                             } else {
                                 const resized = try rgbToRgbaF32Resize(gpa, rgb, work_w, work_h);
                                 defer gpa.free(resized);
-                                const z_base = try self.vae.encode(gpa, io, &self.fns, resized, work_h, work_w, null);
+                                const z_base = try self.vae.encodeWithProgress(gpa, io, &self.fns, resized, work_h, work_w, null, vae_plan.nextRange(vae_mod.QwenImage21Vae.countEncodeBands(work_h, work_w)));
                                 errdefer gpa.free(z_base);
                                 normalizeQwenLatentInPlace(z_base, h_lat, w_lat);
                                 owned_base_latent = z_base;
@@ -706,14 +707,17 @@ pub const QwenImage21Pipeline = struct {
         var uncached_uncond: ?te_mod.ConditionResult = null;
         defer if (uncached_uncond) |*c| c.deinit(gpa);
         var te_ms: f64 = 0.0;
-        const cond_enc = try self.encodePromptCached(gpa, io, tok_res.ids, req, req.ref_images.len == 0, &uncached_cond, &te_ms);
+        const cond_hit = self.te_cache.lookup(tok_res.ids) != null;
+        const uncond_hit = uncond_tok_opt == null or self.te_cache.lookup(uncond_tok_opt.?.ids) != null;
+        const te_total_layers: u32 = (if (!cond_hit) te_mod.num_layers else 0) + (if (uncond_tok_opt != null and !uncond_hit) te_mod.num_layers else 0);
+        const cond_enc = try self.encodePromptCached(gpa, io, tok_res.ids, req, cond_hit and uncond_hit, 0, if (te_total_layers > 0) te_total_layers else te_mod.num_layers, &uncached_cond, &te_ms);
         const cond_hidden = cond_enc.hidden;
         const cond_n_tokens = cond_enc.n_tokens;
         var uncond_hidden: ?[]const f32 = null;
         var uncond_n_tokens: u32 = 0;
         if (uncond_tok_opt) |ut| {
             try events.checkCancel(req.cancel_flag);
-            const u_enc = try self.encodePromptCached(gpa, io, ut.ids, req, false, &uncached_uncond, &te_ms);
+            const u_enc = try self.encodePromptCached(gpa, io, ut.ids, req, false, if (!cond_hit) te_mod.num_layers else 0, if (te_total_layers > 0) te_total_layers else te_mod.num_layers, &uncached_uncond, &te_ms);
             uncond_hidden = u_enc.hidden;
             uncond_n_tokens = u_enc.n_tokens;
         }
@@ -761,8 +765,7 @@ pub const QwenImage21Pipeline = struct {
                     return err;
                 };
                 defer self.releaseVram();
-                if (req.observer) |obs| obs.emitStage(.denoise);
-                var sess = self.dit.loadSessionWithLoras(gpa, io, &self.fns, lora_specs) catch |err| {
+                var sess = self.dit.loadSessionWithLorasAndProgress(gpa, io, &self.fns, lora_specs, req.observer, req.cancel_flag) catch |err| {
                     if (dit_attempt == 0 and (err == error.OutOfMemory or err == error.VramLimitExceeded)) {
                         try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
                         continue;
@@ -875,11 +878,10 @@ pub const QwenImage21Pipeline = struct {
                 return err;
             };
             defer self.releaseVram();
-            if (req.observer) |obs| obs.emitStage(.decode);
-            break :blk try self.vae.decodeBatchWithSink(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
+            break :blk try self.vae.decodeBatchWithProgress(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
                 .ctx = &sink_ctx,
                 .onImageFn = Sink.onImg,
-            });
+            }, req.observer, req.cancel_flag);
         };
         defer {
             for (rgbas) |r| gpa.free(r);
@@ -907,13 +909,15 @@ pub const QwenImage21Pipeline = struct {
         io: std.Io,
         ids: []const u32,
         req: GenerateRequest,
-        emit_hit_stage: bool,
+        emit_cached: bool,
+        layer_offset: u32,
+        layer_total: u32,
         uncached_out: *?te_mod.ConditionResult,
         te_ms: *f64,
     ) Error!struct { hidden: []const f32, n_tokens: u32 } {
         if (self.te_cache.lookupTouch(ids)) |hit| {
-            if (emit_hit_stage) {
-                if (req.observer) |obs| obs.emitStage(.encode);
+            if (emit_cached) {
+                if (req.observer) |obs| obs.emitStageProgress(.{ .stage = .encode, .part = .text, .done = te_mod.num_layers, .total = te_mod.num_layers, .unit = .layers, .cached = true });
             }
             log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
             return .{ .hidden = hit.hidden, .n_tokens = hit.n_tokens };
@@ -932,8 +936,13 @@ pub const QwenImage21Pipeline = struct {
                     return err;
                 };
                 defer self.releaseVram();
-                if (req.observer) |obs| obs.emitStage(.encode);
-                const res = self.te.encodeTokens(gpa, io, &self.fns, ids, .{ .crop_system_turn = true }, null) catch |err| {
+                const res = self.te.encodeTokens(gpa, io, &self.fns, ids, .{
+                    .crop_system_turn = true,
+                    .observer = req.observer,
+                    .cancel_flag = req.cancel_flag,
+                    .layer_offset = layer_offset,
+                    .layer_total = layer_total,
+                }, null) catch |err| {
                     if (te_attempt == 0 and (err == error.OutOfMemory or err == error.VramLimitExceeded)) {
                         try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
                         continue;
@@ -1150,9 +1159,10 @@ pub const Ideogram46Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
+            var vae_plan = helpers.EncodeVaeWorkPlan.fromRefs(src_dims.items[0..src_dims.len], req.ref_images.len, work_w, work_h, req.ref_resolution, req.denoise, req.region != null, crop_plan.cropped, use_global_ref, flux2_vae_mod.Flux2Vae.countEncodeTiles, req.observer, req.cancel_flag);
             try acquireVramObserved(self.vram_hooks, est_enc_vram, req);
             defer self.releaseVram();
-            if (req.observer) |obs| obs.emitStage(.encode);
+            vae_plan.emitStart();
             for (req.ref_images, 0..) |img_bytes, ri| {
                 try events.checkCancel(req.cancel_flag);
                 var rgb = try vision.image.decode(gpa, img_bytes);
@@ -1169,7 +1179,7 @@ pub const Ideogram46Pipeline = struct {
                         const crop_img: vision.image.RgbImage = .{ .width = work_w, .height = work_h, .pixels = crop_u8 };
                         const rgb_crop = try rgbToF3201Crop(gpa, crop_img, work_w, work_h);
                         defer gpa.free(rgb_crop);
-                        const z_crop = try self.vae.encode(gpa, io, &self.fns, rgb_crop, work_h, work_w, null);
+                        const z_crop = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgb_crop, work_h, work_w, null, vae_plan.nextRange(flux2_vae_mod.Flux2Vae.countEncodeTiles(work_h, work_w)));
                         errdefer gpa.free(z_crop);
                         ideogram_mod.processLatentIn(z_crop, h_lat, w_lat);
                         try ref_bufs.append(gpa, z_crop);
@@ -1179,7 +1189,7 @@ pub const Ideogram46Pipeline = struct {
                             const gd = computeRefDimensions(rgb.width, rgb.height, 5, 512);
                             const rgb_g = try rgbToF3201Resize(gpa, rgb, gd.w, gd.h);
                             defer gpa.free(rgb_g);
-                            const z_g = try self.vae.encode(gpa, io, &self.fns, rgb_g, gd.h, gd.w, null);
+                            const z_g = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgb_g, gd.h, gd.w, null, vae_plan.nextRange(flux2_vae_mod.Flux2Vae.countEncodeTiles(gd.h, gd.w)));
                             errdefer gpa.free(z_g);
                             ideogram_mod.processLatentIn(z_g, gd.h / 16, gd.w / 16);
                             try ref_bufs.append(gpa, z_g);
@@ -1200,7 +1210,7 @@ pub const Ideogram46Pipeline = struct {
                     try rgbToF3201Crop(gpa, rgb, rw, rh);
                 defer gpa.free(rgb_01);
 
-                const z = try self.vae.encode(gpa, io, &self.fns, rgb_01, rh, rw, null);
+                const z = try self.vae.encodeWithProgress(gpa, io, &self.fns, rgb_01, rh, rw, null, vae_plan.nextRange(flux2_vae_mod.Flux2Vae.countEncodeTiles(rh, rw)));
                 errdefer gpa.free(z);
                 ideogram_mod.processLatentIn(z, rh / 16, rw / 16);
                 try ref_bufs.append(gpa, z);
@@ -1212,7 +1222,7 @@ pub const Ideogram46Pipeline = struct {
                     } else {
                         const resized = try rgbToF3201Resize(gpa, rgb, work_w, work_h);
                         defer gpa.free(resized);
-                        const z_base = try self.vae.encode(gpa, io, &self.fns, resized, work_h, work_w, null);
+                        const z_base = try self.vae.encodeWithProgress(gpa, io, &self.fns, resized, work_h, work_w, null, vae_plan.nextRange(flux2_vae_mod.Flux2Vae.countEncodeTiles(work_h, work_w)));
                         errdefer gpa.free(z_base);
                         ideogram_mod.processLatentIn(z_base, h_lat, w_lat);
                         owned_base_latent = z_base;
@@ -1234,9 +1244,7 @@ pub const Ideogram46Pipeline = struct {
         var cond_n_tokens: u32 = 0;
         var te_ms: f64 = 0.0;
         if (self.te_cache.lookup(ids)) |hit| {
-            if (req.ref_images.len == 0) {
-                if (req.observer) |obs| obs.emitStage(.encode);
-            }
+            if (req.observer) |obs| obs.emitStageProgress(.{ .stage = .encode, .part = .text, .done = te_mod.num_layers, .total = te_mod.num_layers, .unit = .layers, .cached = true });
             cond_hidden = hit.hidden;
             cond_n_tokens = hit.n_tokens;
             log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
@@ -1245,10 +1253,11 @@ pub const Ideogram46Pipeline = struct {
             const cond = blk: {
                 try acquireVramObserved(self.vram_hooks, 7600 * 1024 * 1024, req);
                 defer self.releaseVram();
-                if (req.observer) |obs| obs.emitStage(.encode);
                 break :blk try self.te.encodeTokens(gpa, io, &self.fns, ids, .{
                     .crop_system_turn = false,
                     .tap_layers = &te_mod.ideogram4_tap_layers,
+                    .observer = req.observer,
+                    .cancel_flag = req.cancel_flag,
                 }, null);
             };
             const t_te1 = std.Io.Timestamp.now(io, .awake);
@@ -1301,7 +1310,6 @@ pub const Ideogram46Pipeline = struct {
                     return err;
                 };
                 defer self.releaseVram();
-                if (req.observer) |obs| obs.emitStage(.denoise);
                 const sampled = self.dit.sampleBatch(
                     gpa,
                     io,
@@ -1391,11 +1399,10 @@ pub const Ideogram46Pipeline = struct {
                 return err;
             };
             defer self.releaseVram();
-            if (req.observer) |obs| obs.emitStage(.decode);
-            break :blk try self.vae.decodeBatchWithSink(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
+            break :blk try self.vae.decodeBatchWithProgress(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
                 .ctx = &sink_ctx,
                 .onImageFn = Sink.onImg,
-            });
+            }, req.observer, req.cancel_flag);
         };
         defer {
             for (rgbs) |r| gpa.free(r);

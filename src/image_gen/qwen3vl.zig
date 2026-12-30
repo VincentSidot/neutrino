@@ -15,6 +15,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const events = @import("events.zig");
 
 const Allocator = std.mem.Allocator;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
@@ -50,6 +51,7 @@ pub const Error = error{
     InvalidEncoderShape,
     TokenOutOfRange,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
@@ -68,6 +70,14 @@ pub const EncodeOptions = struct {
     /// `[n_tokens, 4096 * tap_layers.len]` (`(seq, 4096, n_taps)` row-major, matching `Ideogram4TEModel`).
     /// Empty slice keeps the default single last-layer output `[n_tokens, 4096]`.
     tap_layers: []const u32 = &.{},
+    /// Optional stage progress observer (`encode/text` in `layers`, `#209`).
+    observer: ?events.StepObserver = null,
+    /// Optional cooperative cancellation flag checked during weight upload and every layer (`#209`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Layer offset for multi-pass CFG text encoding (`0` normal, `36` for uncond pass, `#209`).
+    layer_offset: u32 = 0,
+    /// Total layer count reported to `observer` (`0` defaults to `max_layers`, `#209`).
+    layer_total: u32 = 0,
 };
 
 /// Result returned by `Qwen3VlEncoder.encodeTokens`.
@@ -183,6 +193,20 @@ pub const Qwen3VlEncoder = struct {
         if (token_ids.len == 0) return error.InvalidEncoderShape;
         const n_seq: u32 = @intCast(token_ids.len);
         const n_run_layers: u32 = @min(opts.max_layers, num_layers);
+        const total_layers: u32 = if (opts.layer_total > 0) opts.layer_total else n_run_layers;
+
+        try events.checkCancel(opts.cancel_flag);
+        if (opts.observer) |obs| {
+            if (opts.layer_offset == 0) {
+                obs.emitStageProgress(.{
+                    .stage = .encode,
+                    .part = .text,
+                    .done = 0,
+                    .total = total_layers,
+                    .unit = .layers,
+                });
+            }
+        }
 
         // 1. CPU embedding lookup (reads only n_seq rows from disk, 0 VRAM for 622 MiB table!).
         const embeds = try self.embedTokensCpu(gpa, io, token_ids);
@@ -203,7 +227,19 @@ pub const Qwen3VlEncoder = struct {
 
         const w_dev = arena;
         const sc_dev = arena + w_bytes;
-        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
+        cuda.transfer.uploadFileSpansWithProgressCancel(
+            io,
+            self.sf.path,
+            self.layout.ops,
+            w_dev,
+            cuda.transfer.default_stage_bytes,
+            null,
+            opts.cancel_flag,
+        ) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.OpenFailed, error.ReadFailed => error.ReadFailed,
+            else => |e| e,
+        };
 
         const x_dev = sc_dev + sc_layout.off_x;
         const q_dev = sc_dev + sc_layout.off_q;
@@ -244,8 +280,26 @@ pub const Qwen3VlEncoder = struct {
         defer if (tap_scratch) |ts| gpa.free(ts);
         var next_tap: usize = 0;
 
+        var fences = try events.EventFenceTracker(num_layers).init(
+            n_run_layers,
+            opts.observer,
+            opts.cancel_flag,
+            .encode,
+            .text,
+            .layers,
+            opts.layer_offset,
+            total_layers,
+            null,
+            null,
+        );
+        defer fences.deinit();
+
         // 4. Execute Transformer layers (`0 .. n_run_layers`).
         for (0..n_run_layers) |li| {
+            if (events.isCancelled(opts.cancel_flag)) {
+                if (stream) |s| s.synchronize() catch |err| log.warn("qwen3vl cancel sync failed: {t}", .{err}) else cuda.Context.synchronize() catch |err| log.warn("qwen3vl cancel sync failed: {t}", .{err});
+                return error.Cancelled;
+            }
             const ly = self.layout.layers[li];
 
             // Pre-attention RMSNorm + ConvRot-256 + INT8 quant
@@ -316,10 +370,12 @@ pub const Qwen3VlEncoder = struct {
             }, .{ gate_dev, up_dev, xq_dev, xs_dev, intermediate_size });
 
             try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.down_proj, x_dev, x_dev, n_seq, hidden_size, intermediate_size, 2, stream);
+            try fences.recordAndPoll(li, stream);
 
             // Capture multi-layer tap if requested (Ideogram 4 / 4.6: permute (n_taps, seq, 4096) -> (seq, 4096, n_taps)).
             if (next_tap < n_taps and opts.tap_layers[next_tap] == li) {
                 if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+                try fences.pollCompleted();
                 const tmp = tap_scratch.?;
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(tmp), x_dev + src_off);
                 for (0..keep_tokens) |ti| {
@@ -333,7 +389,7 @@ pub const Qwen3VlEncoder = struct {
             }
         }
 
-        if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+        try fences.waitAndReport(io, stream);
 
         if (n_taps == 0) {
             try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), x_dev + src_off);

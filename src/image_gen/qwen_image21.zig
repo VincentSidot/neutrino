@@ -213,51 +213,48 @@ pub const QwenImage21Dit = struct {
     }
 
     /// Ephemerally stream the 6.76 GiB weights to VRAM and return an RAII GPU session.
-    /// Caller MUST call `session.deinit()` to restore `0 MiB` VRAM.
     pub fn loadSession(self: *const QwenImage21Dit, io: std.Io, fns: *const KernelFns) Error!Session {
+        return self.loadSessionWithProgress(io, fns, null, null);
+    }
+
+    /// Like `loadSession`, reporting GPU-completed weight upload bytes and checking `cancel_flag` (`#209`).
+    pub fn loadSessionWithProgress(self: *const QwenImage21Dit, io: std.Io, fns: *const KernelFns, on_bytes: ?cuda.transfer.ByteProgressHook, cancel_flag: ?*const std.atomic.Value(bool)) Error!Session {
         const w_bytes = alignUp(self.layout.total_bytes, 256);
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes);
-
         const w_dev = try cuda.memory.alloc(w_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| log.warn("dit w_dev free on err failed: {t}", .{err});
-
-        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
-
-        return .{
-            .dit = self,
-            .fns = fns,
-            .w_dev = w_dev,
+        cuda.transfer.uploadFileSpansWithProgressCancel(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes, on_bytes, cancel_flag) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.OpenFailed, error.ReadFailed => error.ReadFailed,
+            else => |e| e,
         };
+        return .{ .dit = self, .fns = fns, .w_dev = w_dev };
     }
 
     /// Ephemerally stream the base weights plus an optional single LoRA into VRAM (`#153`).
-    pub fn loadSessionWithLora(
-        self: *const QwenImage21Dit,
-        gpa: Allocator,
-        io: std.Io,
-        fns: *const KernelFns,
-        lora_spec: ?lora_mod.Spec,
-    ) Error!Session {
-        if (lora_spec) |s| return self.loadSessionWithLoras(gpa, io, fns, &.{s});
-        return self.loadSessionWithLoras(gpa, io, fns, &.{});
+    pub fn loadSessionWithLora(self: *const QwenImage21Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, lora_spec: ?lora_mod.Spec) Error!Session {
+        return self.loadSessionWithLoras(gpa, io, fns, if (lora_spec) |s| &.{s} else &.{});
     }
 
     /// Ephemerally stream base weights plus up to `lora.max_loras` canonically sorted LoRAs (`#176`).
-    pub fn loadSessionWithLoras(
-        self: *const QwenImage21Dit,
-        gpa: Allocator,
-        io: std.Io,
-        fns: *const KernelFns,
-        lora_specs: []const lora_mod.Spec,
-    ) Error!Session {
-        var sess = try self.loadSession(io, fns);
+    pub fn loadSessionWithLoras(self: *const QwenImage21Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, lora_specs: []const lora_mod.Spec) Error!Session {
+        return self.loadSessionWithLorasAndProgress(gpa, io, fns, lora_specs, null, null);
+    }
+
+    /// Like `loadSessionWithLoras`, reporting `denoise/weights` progress and checking `cancel_flag` (`#209`).
+    pub fn loadSessionWithLorasAndProgress(self: *const QwenImage21Dit, gpa: Allocator, io: std.Io, fns: *const KernelFns, lora_specs: []const lora_mod.Spec, observer: ?events.StepObserver, cancel_flag: ?*const std.atomic.Value(bool)) Error!Session {
+        var wprog = events.ByteWeightsProgress.init(observer, self.layout.total_bytes);
+        wprog.emitStart();
+        var sess = try self.loadSessionWithProgress(io, fns, wprog.asHook(), cancel_flag);
         errdefer sess.deinit();
         var sorted_buf: [lora_mod.max_loras]lora_mod.Spec = undefined;
         const active = try lora_mod.canonicalizeSpecs(lora_specs, &sorted_buf);
         for (active) |spec| {
+            try events.checkCancel(cancel_flag);
             sess.loras[sess.loras_len] = try lora_mod.DeviceLora.load(gpa, io, spec.path, spec.strength, self.vram_ceiling_bytes);
             sess.loras_len += 1;
         }
+        wprog.emitDone();
         return sess;
     }
 

@@ -13,6 +13,7 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
 const vae_tile = @import("vae_tile.zig");
+const events = @import("events.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -57,6 +58,7 @@ pub const latents_std: [64]f32 = .{
 pub const Error = error{
     InvalidVaeShape,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
@@ -306,6 +308,14 @@ pub const QwenImage21Vae = struct {
         return self.decodeBatchWithSink(gpa, io, fns, latents, h_lat, w_lat, stream, null);
     }
 
+    /// Number of horizontal bands used when encoding an `h_img x w_img` image (`#209`).
+    pub fn countEncodeBands(h_img: u32, w_img: u32) u32 {
+        const h_lat: u32 = @max(@as(u32, 1), h_img / 16);
+        const w_lat: u32 = @max(@as(u32, 1), w_img / 16);
+        const core_lat = vae_tile.chooseQwenEncodeBandCoreLat(h_lat, w_lat, max_band_buf_bytes);
+        return (h_lat + core_lat - 1) / core_lat;
+    }
+
     /// Like `decodeBatch`, optionally notifying `sink` immediately after each image decodes (`#179`).
     pub fn decodeBatchWithSink(
         self: *QwenImage21Vae,
@@ -318,17 +328,42 @@ pub const QwenImage21Vae = struct {
         stream: ?cuda.Stream,
         sink: ?DecodedImageSink,
     ) Error![][]f32 {
+        return self.decodeBatchWithProgress(gpa, io, fns, latents, h_lat, w_lat, stream, sink, null, null);
+    }
+
+    /// Like `decodeBatchWithSink`, reporting per-image `decode/vae` tiles/blocks and checking `cancel_flag` (`#209`).
+    pub fn decodeBatchWithProgress(
+        self: *QwenImage21Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        latents: []const []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        stream: ?cuda.Stream,
+        sink: ?DecodedImageSink,
+        observer: ?events.StepObserver,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) Error![][]f32 {
         if (latents.len == 0) return error.InvalidVaeShape;
         const expected = @as(usize, h_lat) * w_lat * self.z_dim;
         for (latents) |z_nhwc| {
             if (z_nhwc.len != expected) return error.InvalidVaeShape;
         }
+        try events.checkCancel(cancel_flag);
 
         const h_img: u32 = h_lat * 16;
         const w_img: u32 = w_lat * 16;
         const mem = self.computeDecodeArenaSizes(h_lat, w_lat);
         const bands = try vae_tile.buildQwenDecodeBands(gpa, h_lat, mem.core_lat);
         defer gpa.free(bands);
+
+        const dec_unit: events.Unit = if (bands.len > 1) .tiles else .blocks;
+        const dec_total: u32 = if (bands.len > 1) @intCast(bands.len) else 7;
+        const n_imgs: u32 = @intCast(latents.len);
+        if (observer) |obs| {
+            obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = 0, .total = dec_total, .unit = dec_unit, .image = 0, .images = n_imgs });
+        }
 
         try self.ensurePackReady(gpa, io, &self.pinned_dec, self.dec.ops, self.dec.total_bytes);
         const host_blob = self.pinned_dec.?;
@@ -363,6 +398,27 @@ pub const QwenImage21Vae = struct {
         }
 
         for (latents, 0..) |z_nhwc, idx| {
+            try events.checkCancel(cancel_flag);
+            const img_u32: u32 = @intCast(idx);
+            if (observer) |obs| {
+                if (idx > 0) {
+                    obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = 0, .total = dec_total, .unit = dec_unit, .image = img_u32, .images = n_imgs });
+                }
+            }
+            var blk_fences = try events.EventFenceTracker(7).init(
+                if (bands.len == 1) 7 else 0,
+                if (bands.len == 1) observer else null,
+                cancel_flag,
+                .decode,
+                .vae,
+                .blocks,
+                0,
+                7,
+                img_u32,
+                n_imgs,
+            );
+            defer blk_fences.deinit();
+
             // 1. Run `mid` (`conv2 + conv1 + middle.0/1/2`) ONCE whole at `1x` latent resolution.
             const mid_slot = try streamer.prefetch(host_blob, self.dec.parts[0]);
             const st0_prefetch_early = if (bands.len == 1) try streamer.prefetch(host_blob, self.dec.parts[1]) else 0;
@@ -374,10 +430,12 @@ pub const QwenImage21Vae = struct {
             try launchResBlock(fns, w_mid, self.dec.mid_res0, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
             try launchMidAttn(fns, w_mid, self.dec.mid_attn, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
             try launchResBlock(fns, w_mid, self.dec.mid_res2, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
+            try blk_fences.recordAndPoll(0, cs);
             try streamer.release(mid_slot);
 
             if (bands.len > 1) {
                 try streamer.comp_stream.synchronize();
+                try events.checkCancel(cancel_flag);
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(mid_host), buf_a_base);
             }
 
@@ -387,6 +445,7 @@ pub const QwenImage21Vae = struct {
             // 2. Decode exact progressive-halo horizontal bands through Stages 0..4 + Head,
             //    double-buffering stage weights on `copy_stream` (`0` blending, exact vs monolithic!).
             for (bands, 0..) |b, bi| {
+                try events.checkCancel(cancel_flag);
                 var a_dev = buf_a_base;
                 var b_dev = buf_b_base;
                 var cur_h: u32 = b.inHeight();
@@ -457,6 +516,7 @@ pub const QwenImage21Vae = struct {
                         }
                     }
 
+                    try blk_fences.recordAndPoll(1 + si, cs);
                     try streamer.release(cur_slot);
                     cur_slot = next_slot;
                 }
@@ -465,8 +525,13 @@ pub const QwenImage21Vae = struct {
                 const w_head = try streamer.acquire(cur_slot);
                 try launchRmsNormSilu(fns, w_head + self.dec.head_norm_g, a_dev, b_dev, cur_h * cur_w, 144, true, cs);
                 try launchConv(fns, w_head, self.dec.head_conv, b_dev, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, false, cs);
+                try blk_fences.recordAndPoll(6, cs);
                 try streamer.release(cur_slot);
-                try streamer.comp_stream.synchronize();
+                if (bands.len == 1) {
+                    try blk_fences.waitAndReport(io, cs);
+                } else {
+                    try streamer.comp_stream.synchronize();
+                }
 
                 const out_row_elems: usize = @as(usize, w_img) * self.img_channels;
                 const core_rows: usize = b.outY1() - b.outY0();
@@ -474,12 +539,18 @@ pub const QwenImage21Vae = struct {
                 const dst_slice = out[@as(usize, b.outY0()) * out_row_elems .. @as(usize, b.outY1()) * out_row_elems];
                 std.debug.assert(dst_slice.len == core_rows * out_row_elems);
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst_slice), a_dev + dev_off);
+                if (bands.len > 1) {
+                    if (observer) |obs| {
+                        obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = @intCast(bi + 1), .total = dec_total, .unit = .tiles, .image = img_u32, .images = n_imgs });
+                    }
+                }
             }
 
             outs[idx] = out;
             completed = idx + 1;
             if (sink) |s| {
                 s.onImageFn(s.ctx, idx, out) catch |err| {
+                    if (err == error.Cancelled) return error.Cancelled;
                     log.warn("vae decoded image sink[{d}] failed: {t}", .{ idx, err });
                 };
             }
@@ -500,9 +571,25 @@ pub const QwenImage21Vae = struct {
         w_img: u32,
         stream: ?cuda.Stream,
     ) Error![]f32 {
+        return self.encodeWithProgress(gpa, io, fns, img_nhwc, h_img, w_img, stream, .{});
+    }
+
+    /// Like `encode`, reporting `encode/vae` tiles/blocks into `prog` and checking `prog.cancel_flag` (`#209`).
+    pub fn encodeWithProgress(
+        self: *QwenImage21Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        img_nhwc: []const f32,
+        h_img: u32,
+        w_img: u32,
+        stream: ?cuda.Stream,
+        prog: events.VaeProgressRange,
+    ) Error![]f32 {
         if (h_img % 16 != 0 or w_img % 16 != 0) return error.InvalidVaeShape;
         const expected = @as(usize, h_img) * w_img * self.img_channels;
         if (img_nhwc.len != expected) return error.InvalidVaeShape;
+        try events.checkCancel(prog.cancel_flag);
 
         const h_lat: u32 = h_img / 16;
         const w_lat: u32 = w_img / 16;
@@ -535,8 +622,24 @@ pub const QwenImage21Vae = struct {
             &.{};
         defer if (enc_mid_in.len > 0) gpa.free(enc_mid_in);
 
+        const track_blocks = (bands.len == 1 and prog.unit == .blocks);
+        var enc_fences = try events.EventFenceTracker(6).init(
+            if (track_blocks) 6 else 0,
+            if (track_blocks) prog.observer else null,
+            prog.cancel_flag,
+            prog.stage,
+            .vae,
+            .blocks,
+            prog.offset,
+            prog.total,
+            prog.image,
+            prog.images,
+        );
+        defer enc_fences.deinit();
+
         // 1. Run `conv1 + Stages 0..4` band-by-band (`16x -> 1x`) with exact 144-px halo.
-        for (bands) |b| {
+        for (bands, 0..) |b, bi| {
+            try events.checkCancel(prog.cancel_flag);
             const in_h = b.inPxHeight();
             const px_row_elems: usize = @as(usize, w_img) * self.img_channels;
             const src_px = img_nhwc[@as(usize, b.in_px_y0) * px_row_elems .. @as(usize, b.in_px_y1) * px_row_elems];
@@ -574,6 +677,7 @@ pub const QwenImage21Vae = struct {
                 cur_h = next_h;
                 cur_w = next_w;
 
+                try enc_fences.recordAndPoll(si, cs);
                 try streamer.release(cur_slot);
                 cur_slot = next_slot;
             }
@@ -585,6 +689,8 @@ pub const QwenImage21Vae = struct {
                 const dev_off: u64 = @as(u64, top_lat) * lat_row_elems * @sizeOf(f32);
                 const dst_lat = enc_mid_in[@as(usize, b.core_lat_y0) * lat_row_elems .. @as(usize, b.core_lat_y1) * lat_row_elems];
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst_lat), buf_a + dev_off);
+                // Hold final tile report until mid+head finishes below so `done == total` means encode is done.
+                if (bi + 1 < bands.len) prog.report(@intCast(bi + 1));
             } else {
                 // Single band: `cur_slot` already prefetched `parts[5]` (mid+head+post) and `buf_a` holds full `[h_lat, w_lat, 768]`.
                 const w_mid = try streamer.acquire(cur_slot);
@@ -594,8 +700,15 @@ pub const QwenImage21Vae = struct {
                 try launchRmsNormSilu(fns, w_mid + self.enc.head_norm_g, buf_a, buf_b, h_lat * w_lat, 768, true, cs);
                 try launchConv(fns, w_mid, self.enc.head_conv, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
                 try launchConv(fns, w_mid, self.enc.post_conv1_mu, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+                try enc_fences.recordAndPoll(5, cs);
                 try streamer.release(cur_slot);
-                try streamer.comp_stream.synchronize();
+                if (track_blocks) {
+                    try enc_fences.waitAndReport(io, cs);
+                } else {
+                    try streamer.comp_stream.synchronize();
+                    try events.checkCancel(prog.cancel_flag);
+                    prog.report(1);
+                }
 
                 const out = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * self.z_dim);
                 errdefer gpa.free(out);
@@ -605,6 +718,7 @@ pub const QwenImage21Vae = struct {
         }
 
         // 2. Multi-band path: run `mid + head + post_conv1_mu` ONCE whole at `1x` latent resolution.
+        try events.checkCancel(prog.cancel_flag);
         const mid_slot = try streamer.prefetch(host_blob, self.enc.parts[5]);
         const w_mid = try streamer.acquire(mid_slot);
         try cuda.memory.copyHtoDAsync(buf_a, std.mem.sliceAsBytes(enc_mid_in), cs);
@@ -616,6 +730,8 @@ pub const QwenImage21Vae = struct {
         try launchConv(fns, w_mid, self.enc.post_conv1_mu, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
         try streamer.release(mid_slot);
         try streamer.comp_stream.synchronize();
+        try events.checkCancel(prog.cancel_flag);
+        prog.report(@intCast(bands.len));
 
         const out = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * self.z_dim);
         errdefer gpa.free(out);

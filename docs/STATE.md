@@ -28,9 +28,16 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    (`/`), and live metrics (`/metrics`).
 2. **Multimodal Auxiliary GPU Stack (all `0 MiB` VRAM at rest under
    `VramArbiter`)**:
-   - **Vision (`--mmproj`, `#67`, `#113`, `#159`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
+   - **Vision (`--mmproj`, `#67`, `#113`, `#159`, `#208`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
      27L ViT + FP16 `HMMA.16816` FlashAttn + M-RoPE (`6.14×` faster, `-47 %`
-     VRAM vs BF16), native 1-pass `VQAScore` (`POST /v1/vision/score`,
+     VRAM vs BF16), shared `cuda.transfer.ensureVramRoomWithProbe` across all 4
+     vision callers (`encoder`, `pixtral`, `nvdec`, `ofa`) borrowing total
+     `need + safety_margin` with live arbiter ceiling sync and HTTP **`507
+     vram_too_small`** (`{need_mib, available_mib}`) propagation across
+     `/v1/chat/completions`, `/v1/vision/score`, and `/v1/sessions` (`#208`,
+     verified live on RTX 3090 `1920–1935 MHz` `62–66 °C` full-card Qwen4
+     `22,298 MiB` reading `512×512` & `864×1152` `'Red circle'` + locked-VRAM
+     `HTTP 507`), native 1-pass `VQAScore` (`POST /v1/vision/score`,
      shared image KV prefix + direct `"Yes"`/`"No"` logit readout, `0 MiB`
      extra VRAM, advertised via `vision.vqa_score` in `GET /v1/capabilities`),
      and content-addressed host-RAM media handles (`POST /v1/media`,
@@ -50,7 +57,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit` / `.image_models`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`, `#186`, `#187`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit` / `.image_models`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`, `#186`, `#187`, `#209`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (official 8-step
      Turbo & 40-step Base schedules, native 2K sizes up to `2752×1536` /
@@ -77,7 +84,15 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `316×212` live previews), single-window multi-seed macro-batching `seeds`/`n`
      in `1..8`, opt-in `"stream": true` **live two-level flushed SSE** via shared
      `SseWriter` across `image_sse` & `vram_events` with pre-lock `stage: "queued"`
-     + `10 s` `: ping` keep-alives + immediate per-image `onImageFn` flushing +
+     + **per-part real-unit stage progress** (`encode/vae` in `tiles`/`blocks`,
+     `encode/text` in `layers` with single `"cached":true` event on hit,
+     `denoise/weights` in GPU-completed `MiB` via `uploadFileSpansWithProgressCancel`,
+     `decode/vae` per-image `image`/`images` in `tiles`/`blocks`; non-blocking
+     `EventFenceTracker` `cuEventQuery` with 0 extra GPU sync, 100 ms throttle,
+     retry reset to `done: 0`, cancel in every part with `0 MiB` VRAM leak, and
+     0 % slowdown vs non-stream, `#209`: RTX 3090 `1830 MHz` `67 °C`, Qwen2.1
+     `1.52 s` stream vs `1.49–1.50 s` plain, Ideogram 4.6 T2I + Edit 1024 Pass 1+2
+     `0->8/8` tiles) + `10 s` `: ping` keep-alives + immediate per-image `onImageFn` flushing +
      `0 MiB` VRAM CPU `x0` linear previews `2.50 ms/step` / `0.48 %` Qwen2.1 &
      `6.35 ms/step` / `0.87 %` Ideogram 4.6 with slow-client frame dropping,
      targeted `X-Request-Id` cancel + zero-CPU Linux `PeerDisconnectWatcher`

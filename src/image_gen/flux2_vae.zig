@@ -14,6 +14,7 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
 const vae_tile = @import("vae_tile.zig");
+const events = @import("events.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -45,6 +46,7 @@ pub const DecodedImageSink = struct {
 pub const Error = error{
     InvalidVaeShape,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
@@ -298,6 +300,16 @@ pub const Flux2Vae = struct {
         return self.decodeBatchWithSink(gpa, io, fns, latents, h_lat, w_lat, stream, null);
     }
 
+    /// Number of 2D tiles used when encoding an `h_img x w_img` image (`#209`).
+    pub fn countEncodeTiles(h_img: u32, w_img: u32) u32 {
+        const h_lat: u32 = @max(@as(u32, 1), h_img / 16);
+        const w_lat: u32 = @max(@as(u32, 1), w_img / 16);
+        const stride: u32 = max_tile_lat - tile_overlap_lat;
+        const ny: u32 = if (h_lat <= max_tile_lat) 1 else 1 + (h_lat - max_tile_lat + stride - 1) / stride;
+        const nx: u32 = if (w_lat <= max_tile_lat) 1 else 1 + (w_lat - max_tile_lat + stride - 1) / stride;
+        return ny * nx;
+    }
+
     /// Same as `decodeBatch`, optionally invoking `sink` as each image finishes decoding (`#179`).
     pub fn decodeBatchWithSink(
         self: *Flux2Vae,
@@ -310,19 +322,49 @@ pub const Flux2Vae = struct {
         stream: ?cuda.Stream,
         sink: ?DecodedImageSink,
     ) Error![][]f32 {
+        return self.decodeBatchWithProgress(gpa, io, fns, latents, h_lat, w_lat, stream, sink, null, null);
+    }
+
+    /// Like `decodeBatchWithSink`, reporting per-image `decode/vae` tiles/blocks and checking `cancel_flag` (`#209`).
+    pub fn decodeBatchWithProgress(
+        self: *Flux2Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        latents: []const []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        stream: ?cuda.Stream,
+        sink: ?DecodedImageSink,
+        observer: ?events.StepObserver,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) Error![][]f32 {
         if (latents.len == 0 or h_lat == 0 or w_lat == 0) return error.InvalidVaeShape;
         const n_lat_pix: usize = @as(usize, h_lat) * w_lat;
         for (latents) |z_nchw| {
             if (z_nchw.len != n_lat_pix * 128) return error.InvalidVaeShape;
         }
-
-        try self.ensureDecoderPacked(gpa, io);
-        const layout = self.dec_layout.?;
-        const host_blob = self.dec_host.?;
+        try events.checkCancel(cancel_flag);
 
         const limit = @max(@as(u32, 4), self.tile_lat_limit);
         const tiles = try vae_tile.buildTiles2D(gpa, h_lat, w_lat, limit, tile_overlap_lat);
         defer gpa.free(tiles);
+        const stats_tiles = if (tiles.len > 1)
+            try vae_tile.buildTiles2D(gpa, h_lat, w_lat, limit, 0)
+        else
+            &[_]vae_tile.Tile2D{};
+        defer if (stats_tiles.len > 0) gpa.free(stats_tiles);
+
+        const dec_unit: events.Unit = if (tiles.len > 1) .tiles else .blocks;
+        const dec_total: u32 = if (tiles.len > 1) @intCast(stats_tiles.len + tiles.len) else 6;
+        const n_imgs: u32 = @intCast(latents.len);
+        if (observer) |obs| {
+            obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = 0, .total = dec_total, .unit = dec_unit, .image = 0, .images = n_imgs });
+        }
+
+        try self.ensureDecoderPacked(gpa, io);
+        const layout = self.dec_layout.?;
+        const host_blob = self.dec_host.?;
 
         const h0: u32 = h_lat * 2;
         const w0: u32 = w_lat * 2;
@@ -372,12 +414,6 @@ pub const Flux2Vae = struct {
             &.{};
         defer if (mid_host.len > 0) gpa.free(mid_host);
 
-        const stats_tiles = if (tiles.len > 1)
-            try vae_tile.buildTiles2D(gpa, h_lat, w_lat, limit, 0)
-        else
-            &[_]vae_tile.Tile2D{};
-        defer if (stats_tiles.len > 0) gpa.free(stats_tiles);
-
         const tile_in_ch: usize = if (whole_mid and tiles.len > 1) 512 else 32;
         const tile_in_host: []f32 = if (tiles.len > 1)
             try gpa.alloc(f32, @as(usize, max_th_lat * 2) * (max_tw_lat * 2) * tile_in_ch)
@@ -402,6 +438,13 @@ pub const Flux2Vae = struct {
         const feather_px: u32 = tile_overlap_lat * 16;
 
         for (latents, 0..) |z_nchw, idx| {
+            try events.checkCancel(cancel_flag);
+            const img_u32: u32 = @intCast(idx);
+            if (observer) |obs| {
+                if (idx > 0) {
+                    obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = 0, .total = dec_total, .unit = dec_unit, .image = img_u32, .images = n_imgs });
+                }
+            }
             // 1. CPU un-BN + 2x2 unpatchify: `[128, h_lat, w_lat]` -> `[h_lat*2, w_lat*2, 32]` NHWC.
             for (0..32) |c| {
                 for (0..2) |pi| {
@@ -426,6 +469,8 @@ pub const Flux2Vae = struct {
             errdefer gpa.free(rgb_out);
 
             if (tiles.len == 1) {
+                var blk_fences = try events.EventFenceTracker(6).init(6, observer, cancel_flag, .decode, .vae, .blocks, 0, 6, img_u32, n_imgs);
+                defer blk_fences.deinit();
                 var a_dev = a_base;
                 var b_dev = b_base;
                 var gn_tape: GnTape = .{ .base_dev = gn_stats };
@@ -436,19 +481,23 @@ pub const Flux2Vae = struct {
                 var slot = try streamer.prefetch(host_blob, layout.parts[0]);
                 var next_slot = try streamer.prefetch(host_blob, layout.parts[1]);
                 try runDecMid(&streamer, slot, fns, &a_dev, &b_dev, c_dev, &gn_tape, layout, cur_h, cur_w, cs);
+                try blk_fences.recordAndPoll(0, cs);
                 slot = next_slot;
                 // up[0] resblocks (part 1)
                 next_slot = try streamer.prefetch(host_blob, layout.parts[2]);
                 try runDecUpResOnly(&streamer, slot, fns, &a_dev, &b_dev, c_dev, &gn_tape, layout.up[0], cur_h, cur_w, cs);
+                try blk_fences.recordAndPoll(1, cs);
                 slot = next_slot;
                 // up[0].upsample + up[1] (part 2), up[2] (part 3), up[3] (part 4)
                 for (1..4) |s_idx| {
                     next_slot = try streamer.prefetch(host_blob, layout.parts[s_idx + 2]);
                     try runDecUp(&streamer, slot, fns, &a_dev, &b_dev, c_dev, &gn_tape, if (s_idx == 1) layout.up[0].upsample else null, layout.up[s_idx], &cur_h, &cur_w, cs);
+                    try blk_fences.recordAndPoll(1 + s_idx, cs);
                     slot = next_slot;
                 }
                 try runDecHead(&streamer, slot, fns, &a_dev, &b_dev, &gn_tape, layout, cur_h, cur_w, true, cs);
-                try cs.synchronize();
+                try blk_fences.recordAndPoll(5, cs);
+                try blk_fences.waitAndReport(io, cs);
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(rgb_out), a_dev);
             } else {
                 @memset(rgb_out, 0.0);
@@ -471,7 +520,8 @@ pub const Flux2Vae = struct {
                 // Pass 1 (non-overlapping tiles, 1.0x pixels): collect exact global GroupNorm32 stats (`#179`).
                 var global_gn: GnGlobalStats = .{};
                 var raw_gn_host: [gn_batch_slots][64]f32 = undefined;
-                for (stats_tiles) |tile| {
+                for (stats_tiles, 0..) |tile, si| {
+                    try events.checkCancel(cancel_flag);
                     const th0: u32 = tile.lh() * 2;
                     const tw0: u32 = tile.lw() * 2;
                     try uploadTileInput(tile, w0, tile_in_ch, if (whole_mid) mid_host else z_unpatched, tile_in_host, a_base, cs);
@@ -486,10 +536,14 @@ pub const Flux2Vae = struct {
                     try cs.synchronize();
                     try cuda.memory.copyDtoH(std.mem.sliceAsBytes(raw_gn_host[0..tape.cursor]), gn_stats);
                     global_gn.addTile(&raw_gn_host, &tape.n_pix, &tape.c_tot, tape.cursor);
+                    if (observer) |obs| {
+                        obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = @intCast(si + 1), .total = dec_total, .unit = .tiles, .image = img_u32, .images = n_imgs });
+                    }
                 }
 
                 // Pass 2 (overlapping cosine-feathered tiles): apply global GroupNorm32 stats (zero stats kernel!).
-                for (tiles) |tile| {
+                for (tiles, 0..) |tile, ti| {
+                    try events.checkCancel(cancel_flag);
                     const th0: u32 = tile.lh() * 2;
                     const tw0: u32 = tile.lw() * 2;
                     global_gn.fillForTile(th0, tw0, whole_mid, &raw_gn_host);
@@ -509,6 +563,9 @@ pub const Flux2Vae = struct {
                     const tile_rgb = tile_rgb_host[0..n_tile_rgb];
                     try cuda.memory.copyDtoH(std.mem.sliceAsBytes(tile_rgb), a_dev);
                     vae_tile.accumulateTileNhwc(rgb_out, wsum, w_img, tile_rgb, tile, 16, feather_px, 3);
+                    if (observer) |obs| {
+                        obs.emitStageProgress(.{ .stage = .decode, .part = .vae, .done = @intCast(stats_tiles.len + ti + 1), .total = dec_total, .unit = .tiles, .image = img_u32, .images = n_imgs });
+                    }
                 }
                 vae_tile.normalizeAccumNhwc(rgb_out, wsum, 3);
             }
@@ -520,6 +577,7 @@ pub const Flux2Vae = struct {
             completed = idx + 1;
             if (sink) |cb| {
                 cb.onImageFn(cb.ctx, idx, rgb_out) catch |err| {
+                    if (err == error.Cancelled) return error.Cancelled;
                     log.warn("flux2_vae decoded image sink[{d}] failed: {t}", .{ idx, err });
                 };
             }
@@ -540,9 +598,25 @@ pub const Flux2Vae = struct {
         w_img: u32,
         stream: ?cuda.Stream,
     ) Error![]f32 {
+        return self.encodeWithProgress(gpa, io, fns, rgb_01, h_img, w_img, stream, .{});
+    }
+
+    /// Like `encode`, reporting `encode/vae` tiles/blocks into `prog` and checking `prog.cancel_flag` (`#209`).
+    pub fn encodeWithProgress(
+        self: *Flux2Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        rgb_01: []const f32,
+        h_img: u32,
+        w_img: u32,
+        stream: ?cuda.Stream,
+        prog: events.VaeProgressRange,
+    ) Error![]f32 {
         if (h_img == 0 or w_img == 0 or (h_img % 16) != 0 or (w_img % 16) != 0) return error.InvalidVaeShape;
         const n_pix: usize = @as(usize, h_img) * w_img;
         if (rgb_01.len != n_pix * 3) return error.InvalidVaeShape;
+        try events.checkCancel(prog.cancel_flag);
 
         try self.ensureEncoderPacked(gpa, io);
         const layout = self.enc_layout.?;
@@ -603,7 +677,22 @@ pub const Flux2Vae = struct {
             @memset(wsum, 0.0);
         }
 
-        for (tiles) |tile| {
+        const track_blocks = (tiles.len == 1 and prog.unit == .blocks);
+        for (tiles, 0..) |tile, ti| {
+            try events.checkCancel(prog.cancel_flag);
+            var enc_fences = try events.EventFenceTracker(6).init(
+                if (track_blocks) 6 else 0,
+                if (track_blocks) prog.observer else null,
+                prog.cancel_flag,
+                prog.stage,
+                .vae,
+                .blocks,
+                prog.offset,
+                prog.total,
+                prog.image,
+                prog.images,
+            );
+            defer enc_fences.deinit();
             const th_px: u32 = tile.lh() * 16;
             const tw_px: u32 = tile.lw() * 16;
             const py0: usize = @as(usize, tile.ly0) * 16;
@@ -628,6 +717,7 @@ pub const Flux2Vae = struct {
                 const w_dev = try streamer.acquire(slot);
                 try launchConv(fns, b_dev, w_dev, layout.conv_in, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, cs);
                 try runDownBlock(fns, &a_dev, &b_dev, c_dev, gn_stats, w_dev, layout.down[0], &cur_h, &cur_w, cs);
+                try enc_fences.recordAndPoll(0, cs);
                 try streamer.release(slot);
             }
             slot = next_slot;
@@ -635,6 +725,7 @@ pub const Flux2Vae = struct {
                 next_slot = try streamer.prefetch(host_blob, layout.parts[s_idx + 1]);
                 const w_dev = try streamer.acquire(slot);
                 try runDownBlock(fns, &a_dev, &b_dev, c_dev, gn_stats, w_dev, layout.down[s_idx], &cur_h, &cur_w, cs);
+                try enc_fences.recordAndPoll(s_idx, cs);
                 try streamer.release(slot);
                 slot = next_slot;
             }
@@ -646,6 +737,7 @@ pub const Flux2Vae = struct {
                 try runMidAttn(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_attn, cur_h, cur_w, cs);
                 try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res1, cur_h, cur_w, cs);
                 std.mem.swap(DevicePtr, &a_dev, &b_dev);
+                try enc_fences.recordAndPoll(4, cs);
                 try streamer.release(slot);
             }
             slot = next_slot;
@@ -654,9 +746,16 @@ pub const Flux2Vae = struct {
                 try launchGn32(fns, a_dev, gn_stats, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 512, 1, cs);
                 try launchConv(fns, b_dev, w_dev, layout.conv_out, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, cs);
                 try launchConv(fns, a_dev, w_dev, layout.quant_conv, 0, b_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, cs);
+                try enc_fences.recordAndPoll(5, cs);
                 try streamer.release(slot);
             }
-            try cs.synchronize();
+            if (track_blocks) {
+                try enc_fences.waitAndReport(io, cs);
+            } else {
+                try cs.synchronize();
+                try events.checkCancel(prog.cancel_flag);
+                prog.report(@intCast(ti + 1));
+            }
 
             const n_mom: usize = @as(usize, cur_h) * cur_w * 64;
             const moments = tile_moments[0..n_mom];

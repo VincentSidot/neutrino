@@ -158,6 +158,9 @@ pub const ElasticHook = struct {
     slab_bytes: u64,
     /// Maximum possible resident MoE VRAM in MiB (`0` = unknown / do not auto-grow past current).
     max_moe_mib: u64 = 16_640,
+    /// Minimum VRAM headroom (MiB) below `vram_ceiling_mib` enforced by the backend's own slab allocator (`#210`).
+    /// Prevents `VramArbiter` from repeatedly trying to grow past the backend's internal cap.
+    min_headroom_mib: u64 = 0,
     /// Optional live cache hit-rate probe (`[0.0, 1.0]`) for cheap-knee & PCIe congestion checks.
     hitRateFn: ?*const fn (ctx: *anyopaque) f64 = null,
 };

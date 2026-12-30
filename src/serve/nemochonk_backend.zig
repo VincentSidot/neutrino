@@ -295,6 +295,9 @@ pub const NemoChonkBackend = struct {
             // unified slab pool, so tiny 3 MiB Hyprland VRAM wiggles must not trigger pool wipes.
             .slab_bytes = 256 << 20,
             .max_moe_mib = self.adapter.maxHotSlabsMib(),
+            // Tell VramArbiter about NemoChonk's internal 1,536 MiB slab reserve (`slab_extra_headroom_mib + 640`)
+            // so `tickAutoVram` never loops trying to grow past `computeSlabBudget`'s own cap (#210).
+            .min_headroom_mib = self.adapter.slabHeadroomMib(),
             .hitRateFn = hitRateHook,
         });
     }

@@ -372,14 +372,57 @@ pub const ServeAdapter = struct {
         };
     }
 
+    /// Total VRAM headroom (MiB) below `vram_ceiling_bytes` reserved by NemoChonk's slab allocator (`#210`).
+    pub fn slabHeadroomMib(self: *const ServeAdapter) u64 {
+        return self.eng.cfg.slab_extra_headroom_mib + 640;
+    }
+
+    /// Computes the effective post-cap slab count for `resizeHotSlabs`, returning `null`
+    /// if the capped resize would be a no-op or too small to justify wiping resident slabs (`#210`).
+    pub fn computeEffectiveResizeSlabs(
+        old_slabs: u32,
+        max_hot_slabs: u32,
+        target_mib: u64,
+        slab_bytes: u64,
+        old_pool_bytes: u64,
+        card_used_bytes: u64,
+        slab_ceiling_bytes: u64,
+        ring_slabs: u32,
+    ) ?u32 {
+        const want_slabs_raw: u64 = (target_mib << 20) / slab_bytes;
+        const requested: u32 = @intCast(@min(want_slabs_raw, @as(u64, max_hot_slabs)));
+        const headroom_bytes: u64 = 640 * 1024 * 1024;
+        const used_without_pool = card_used_bytes -| old_pool_bytes;
+        const max_avail = slab_ceiling_bytes -| (used_without_pool + headroom_bytes);
+        const ring_bytes: u64 = @as(u64, ring_slabs) * slab_bytes;
+        const avail_for_cache = if (max_avail >= ring_bytes) max_avail - ring_bytes else 0;
+        const capped_slabs: u32 = @intCast(@min(@as(u64, max_hot_slabs), avail_for_cache / slab_bytes));
+        const effective: u32 = @min(requested, capped_slabs);
+        if (effective == old_slabs) return null;
+        if (effective > old_slabs and (@as(u64, effective - old_slabs) * slab_bytes) < (256 << 20)) return null;
+        if (effective < old_slabs and target_mib > 0 and (@as(u64, old_slabs - effective) * slab_bytes) < (128 << 20)) return null;
+        return effective;
+    }
+
     /// Dynamically shrinks or regrows the GPU hot-expert slab pool to `target_mib`
     /// for `VramArbiter` compatibility when auxiliary engines request VRAM headroom.
+    /// Pre-checks the post-cap slab count before freeing VRAM and preserves learned W-TinyLFU
+    /// scores/hits via `ExpertCache.resizeHotSlabs` (`#210`).
     pub fn resizeHotSlabs(self: *ServeAdapter, target_mib: u64) cuda.Error!void {
         const slab_b: u64 = self.eng.ckpt.expertSlabBytes();
-        const target_bytes = target_mib << 20;
-        const want_slabs_raw: u64 = target_bytes / slab_b;
-        const target_slabs: u32 = @intCast(@min(want_slabs_raw, @as(u64, self.max_hot_slabs)));
-        if (target_slabs == self.eng.num_slabs) return;
+        const old_pool_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_b;
+        const mi = try cuda.memInfo();
+        const card_used_bytes: u64 = mi.total - mi.free;
+        const target_slabs = computeEffectiveResizeSlabs(
+            self.eng.num_slabs,
+            self.max_hot_slabs,
+            target_mib,
+            slab_b,
+            old_pool_bytes,
+            card_used_bytes,
+            self.eng.cfg.slabCeilingBytes(),
+            expert_cache_mod.num_ring_slabs,
+        ) orelse return;
 
         try self.eng.stream.synchronize();
         try self.eng.cache.copy_stream.synchronize();
@@ -391,18 +434,13 @@ pub const ServeAdapter = struct {
             }
         }
 
-        const want_mib: u32 = @intCast((@as(u64, target_slabs) * slab_b) >> 20);
-        self.eng.cache.deinit();
-        self.eng.slab_pool = 0;
-        self.eng.num_slabs = 0;
-
+        const want_mib: u32 = @intCast((@as(u64, target_slabs) * slab_b + ((1 << 20) - 1)) >> 20);
         const eff_mtp_pin: u32 = if (self.eng.cfg.disable_native_mtp) 0 else self.eng.cfg.mtp_pin_slabs;
-        self.eng.cache = expert_cache_mod.ExpertCache.initFormat(
-            self.eng.gpa,
+        _ = self.eng.cache.resizeHotSlabs(
             want_mib,
             self.eng.cfg.slabCeilingBytes(),
             eff_mtp_pin,
-            self.eng.ckpt.is_g8i8,
+            self.eng.stream,
         ) catch |err| switch (err) {
             error.OutOfMemory => return cuda.Error.OutOfMemory,
             else => |e| return e,
@@ -1282,6 +1320,106 @@ test "firstDiffPos finds exact first diverging token index" {
     const b = [_]u32{ 1, 24, 500, 777, 25 };
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(&a, &b));
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(a[0..3], &a));
+}
+
+test "computeEffectiveResizeSlabs prevents 2s no-op wipes and respects hysteresis (#210)" {
+    const slab_b: u64 = expert_cache_mod.g8i8_slab_bytes; // 1,622,016 B (~1.547 MiB)
+    const ring_slabs: u32 = expert_cache_mod.num_ring_slabs; // 10
+    const max_hot: u32 = 9_752;
+    const old_slabs: u32 = 9_215;
+    const old_pool: u64 = @as(u64, old_slabs + ring_slabs) * slab_b;
+    // NemoChonk slabCeilingBytes = vram_ceiling (23,098 MiB) - extra_headroom (896 MiB) = 22,202 MiB.
+    const slab_ceiling: u64 = (23_098 - 896) << 20;
+    // External + dense + KV = 7,292 MiB -> card_used = 7,292 MiB + old_pool (~14,270 MiB) = 21,562 MiB.
+    const base_other: u64 = 7_292 << 20;
+    const card_used_at_cap: u64 = base_other + old_pool;
+
+    // 1. Live #210 bug repro: arbiter asks for +520 MiB while card is already at NemoChonk's cap
+    //    -> capped_slabs == old_slabs (9,215), MUST return null so resident experts are NOT wiped!
+    const old_mib: u64 = (@as(u64, old_slabs) * slab_b) >> 20;
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        ServeAdapter.computeEffectiveResizeSlabs(
+            old_slabs,
+            max_hot,
+            old_mib + 520,
+            slab_b,
+            old_pool,
+            card_used_at_cap,
+            slab_ceiling,
+            ring_slabs,
+        ),
+    );
+
+    // 2. Tiny growth (< 256 MiB net gain) also returns null to avoid pointless cache wipe.
+    const card_used_tiny_room: u64 = (7_150 << 20) + old_pool; // only ~142 MiB extra room
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        ServeAdapter.computeEffectiveResizeSlabs(
+            old_slabs,
+            max_hot,
+            old_mib + 520,
+            slab_b,
+            old_pool,
+            card_used_tiny_room,
+            slab_ceiling,
+            ring_slabs,
+        ),
+    );
+
+    // 3. Genuine growth (>= 256 MiB net gain under ceiling) succeeds and returns higher slab count.
+    const card_used_big_room: u64 = (6_000 << 20) + old_pool;
+    const grown = ServeAdapter.computeEffectiveResizeSlabs(
+        old_slabs,
+        max_hot,
+        old_mib + 520,
+        slab_b,
+        old_pool,
+        card_used_big_room,
+        slab_ceiling,
+        ring_slabs,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(grown > old_slabs);
+    try std.testing.expect((@as(u64, grown - old_slabs) * slab_b) >= (256 << 20));
+
+    // 4. Tiny shrink (< 128 MiB) returns null; real shrink (>= 128 MiB) and target_mib == 0 proceed.
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        ServeAdapter.computeEffectiveResizeSlabs(
+            old_slabs,
+            max_hot,
+            old_mib - 64,
+            slab_b,
+            old_pool,
+            card_used_at_cap,
+            slab_ceiling,
+            ring_slabs,
+        ),
+    );
+    const shrunk = ServeAdapter.computeEffectiveResizeSlabs(
+        old_slabs,
+        max_hot,
+        old_mib - 1_024,
+        slab_b,
+        old_pool,
+        card_used_at_cap,
+        slab_ceiling,
+        ring_slabs,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(shrunk < old_slabs);
+    try std.testing.expectEqual(
+        @as(?u32, 0),
+        ServeAdapter.computeEffectiveResizeSlabs(
+            old_slabs,
+            max_hot,
+            0,
+            slab_b,
+            old_pool,
+            card_used_at_cap,
+            slab_ceiling,
+            ring_slabs,
+        ),
+    );
 }
 
 test {

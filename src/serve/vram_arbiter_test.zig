@@ -670,3 +670,94 @@ test "all four vision callers borrow total need + margin and obtain enough room 
         try std.testing.expectEqual(free_mib, sh.available_mib);
     }
 }
+
+test "VramArbiter respects backend min_headroom_mib and avoids 2s NemoChonk slab-resize thrashing (#210)" {
+    const CappedCard = struct {
+        total_mib: u64 = 24_576,
+        ceiling_mib: u64 = 23_098,
+        backend_headroom_mib: u64 = 1_536, // NemoChonk: 896 extra + 640 internal
+        base_mib: u64 = 7_308, // desktop + dense + KV
+        moe_mib: u64 = 14_254,
+        max_moe_mib: u64 = 15_088,
+        set_calls: u32 = 0,
+
+        fn usedMib(self: *const @This()) u64 {
+            return self.base_mib + self.moe_mib;
+        }
+
+        fn queryMem(raw: *anyopaque) ?CardMemSample {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .used_mib = c.usedMib(), .total_mib = c.total_mib };
+        }
+
+        fn currentMoe(raw: *anyopaque) u64 {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            return c.moe_mib;
+        }
+
+        fn setMoe(raw: *anyopaque, target_mib: u64, _: bool) void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            c.set_calls += 1;
+            const max_allowed_moe = (c.ceiling_mib -| c.backend_headroom_mib) -| c.base_mib;
+            c.moe_mib = @min(@min(c.max_moe_mib, max_allowed_moe), target_mib);
+        }
+
+        fn hitRate(_: *anyopaque) f64 {
+            return 0.92;
+        }
+    };
+
+    var card: CappedCard = .{};
+    // Exact live #210 steady state: card_used = 21,562 MiB == ceiling (23,098) - 1,536 MiB.
+    try std.testing.expectEqual(@as(u64, 21_562), card.usedMib());
+
+    var arb = VramArbiter.init(std.testing.io, card.ceiling_mib);
+    arb.configureAutoVram(true, card.ceiling_mib, 23_610, 520, 2_000);
+    arb.setMemInfoHook(.{ .ctx = &card, .queryFn = CappedCard.queryMem });
+    arb.setElasticHook(.{
+        .ctx = &card,
+        .currentMoeMib = CappedCard.currentMoe,
+        .setMoeMib = CappedCard.setMoe,
+        .hitRateFn = CappedCard.hitRate,
+        .slab_bytes = 256 << 20,
+        .max_moe_mib = card.max_moe_mib,
+        .min_headroom_mib = card.backend_headroom_mib,
+    });
+
+    // 10 consecutive ticks spaced 3 s apart: MUST NOT thrash or call setMoeMib at all!
+    var t_ms: i64 = 10_000;
+    for (0..10) |_| {
+        const res = arb.tickAutoVram(t_ms);
+        try std.testing.expect(!res.grew_moe);
+        try std.testing.expect(!res.shrunk_moe);
+        t_ms += 3_000;
+    }
+    try std.testing.expectEqual(@as(u32, 0), card.set_calls);
+
+    // After a real shrink (e.g. auxiliary engine released VRAM), first tick arms
+    // `low_water_since_ms` and the next tick past `vram_grow_cooldown_ms` regrows
+    // smoothly up to grow_target (21,562 MiB), then stabilizes with 0 further resizes!
+    card.moe_mib = 11_000; // card_used = 18,308 < low_water (21,562 - 1,024 = 20,538)
+    const arm = arb.tickAutoVram(t_ms);
+    try std.testing.expect(!arm.grew_moe);
+    t_ms += 3_000;
+    const regrow = arb.tickAutoVram(t_ms);
+    try std.testing.expect(regrow.grew_moe);
+    try std.testing.expect(card.moe_mib > 11_000);
+    try std.testing.expectEqual(card.moe_mib, regrow.new_moe_mib);
+    try std.testing.expect(card.usedMib() <= card.ceiling_mib - card.backend_headroom_mib);
+
+    // Keep ticking until fully regrown to the cap, then verify steady-state 0 thrashing!
+    for (0..10) |_| {
+        t_ms += 3_000;
+        _ = arb.tickAutoVram(t_ms);
+    }
+    const calls_after_regrow = card.set_calls;
+    for (0..5) |_| {
+        t_ms += 3_000;
+        const idle = arb.tickAutoVram(t_ms);
+        try std.testing.expect(!idle.grew_moe);
+        try std.testing.expect(!idle.shrunk_moe);
+    }
+    try std.testing.expectEqual(calls_after_regrow, card.set_calls);
+}

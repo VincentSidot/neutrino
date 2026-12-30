@@ -216,7 +216,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    TCP disconnect = **`1.3 ms`**, cold post-load cancel = **`0.7 ms`** vs `17.2 s`, Glimmer `61.4–69.5 ms`, Qwen4 aborts after 1st chunk, all bit-exact)
    & stateless 1-pass `ephemeral` `POST /v1/judge` (`ALLOW 0.984` / `DENY 0.996`, 0 KV eviction) `#141`,
    multi-image batch `POST /v1/vision/score` under one `VramArbiter` lease `#144`,
-   `VramArbiter` `resizeHotSlabs`, dynamic grow-on-demand KV/DSA ↔ MoE slab pool `#140`,
+   `VramArbiter` `resizeHotSlabs` (backend-aware `min_headroom_mib` + `computeEffectiveResizeSlabs` pre-cap hysteresis + W-TinyLFU score-preserving `ExpertCache.resizeHotSlabs` preventing idle 2 s cache-wipe thrashing, `#210`), dynamic grow-on-demand KV/DSA ↔ MoE slab pool `#140`,
    lazy chunked `cuMemAllocHost` `PinnedHostL2Cache` (`12.54 GB/s` zero-CPU DMA) `#138`,
    `--nemochonk-cold-policy silent|balanced|max`, `--nemochonk-kv-mode auto|f16|q8_0|sealkv_q4_1`):
    - **Decode (`W=1` & Lossless Native MTP, zero-bubble `router_ev` overlap + fused GDP/MQA/MoE Q8 GEMVs `-207` launches/tok `#137` + `PinnedHostL2Cache` `#138`, `4k–32k` F16 KV, `20,884 MiB` VRAM)**:

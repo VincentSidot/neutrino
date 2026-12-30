@@ -792,8 +792,9 @@ pub const VramArbiter = struct {
 
         const slab_mib: u64 = @max(@as(u64, 1), hook.slab_bytes >> 20);
         const ceiling_mib = self.vram_ceiling_mib;
-        const target_card_mib = if (ceiling_mib > self.headroom_mib) ceiling_mib - self.headroom_mib else 0;
-        const low_water_mib = if (target_card_mib > 4 * slab_mib) target_card_mib - 4 * slab_mib else 0;
+        const target_card_mib = ceiling_mib -| self.headroom_mib;
+        const grow_target_mib = ceiling_mib -| @max(self.headroom_mib, hook.min_headroom_mib);
+        const low_water_mib = grow_target_mib -| 4 * slab_mib;
 
         if (sample.used_mib > ceiling_mib) {
             const raw_excess = sample.used_mib - target_card_mib;
@@ -805,9 +806,10 @@ pub const VramArbiter = struct {
                 const next_mib = @max(self.moe_min_mib, cur_moe_mib -| drop);
                 if (next_mib < cur_moe_mib) {
                     hook.setMoeMib(hook.ctx, next_mib, false);
-                    res.shrunk_moe = true;
-                    res.new_moe_mib = next_mib;
-                    self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_mib << 20;
+                    const actual_moe = hook.currentMoeMib(hook.ctx);
+                    res.shrunk_moe = actual_moe < cur_moe_mib;
+                    res.new_moe_mib = actual_moe;
+                    self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = actual_moe << 20;
                 }
             }
             self.low_water_since_ms = null;
@@ -818,15 +820,16 @@ pub const VramArbiter = struct {
             if (self.low_water_since_ms) |since| {
                 const elapsed: u64 = if (now_ms > since) @intCast(now_ms - since) else 0;
                 if (elapsed >= self.vram_grow_cooldown_ms) {
-                    const avail = target_card_mib -| sample.used_mib;
+                    const avail = grow_target_mib -| sample.used_mib;
                     const add = @min(avail, self.vram_step_mib);
                     if (add >= slab_mib) {
                         const next_mib = @min(hook.max_moe_mib, cur_moe_mib + add);
                         if (next_mib > cur_moe_mib) {
                             hook.setMoeMib(hook.ctx, next_mib, false);
-                            res.grew_moe = true;
-                            res.new_moe_mib = next_mib;
-                            self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_mib << 20;
+                            const actual_moe = hook.currentMoeMib(hook.ctx);
+                            res.grew_moe = actual_moe > cur_moe_mib;
+                            res.new_moe_mib = actual_moe;
+                            self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = actual_moe << 20;
                             self.low_water_since_ms = now_ms;
                         }
                     }
@@ -1335,17 +1338,18 @@ pub const VramArbiter = struct {
                 const next_moe = @max(floor, cur_moe -| aligned_excess);
                 if (next_moe < cur_moe) {
                     h.setMoeMib(h.ctx, next_moe, false);
-                    self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_moe << 20;
+                    self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = h.currentMoeMib(h.ctx) << 20;
                 }
                 return;
             }
-            if (self.grow_hold_count > 0 or cur_moe >= h.max_moe_mib or sample.used_mib >= target_card) return;
-            const avail = target_card - sample.used_mib;
+            const grow_target = self.vram_ceiling_mib -| @max(self.headroom_mib, h.min_headroom_mib);
+            if (self.grow_hold_count > 0 or cur_moe >= h.max_moe_mib or sample.used_mib >= grow_target) return;
+            const avail = grow_target - sample.used_mib;
             if (avail < slab_mib) return;
             const next_moe = @min(h.max_moe_mib, cur_moe + (avail / slab_mib) * slab_mib);
             if (next_moe > cur_moe) {
                 h.setMoeMib(h.ctx, next_moe, sync);
-                self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_moe << 20;
+                self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = h.currentMoeMib(h.ctx) << 20;
             }
             return;
         }
